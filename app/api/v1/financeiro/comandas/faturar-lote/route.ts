@@ -115,8 +115,12 @@ export async function POST(req: NextRequest): Promise<Response> {
     );
   }
 
-  // Check ownership first. A published service block or a canceled appointment
-  // belongs to the organization and should be skipped without rejecting the batch.
+  // O STATUS e o BLOQUEIO são filtrados aqui, e não na consulta: a leitura
+  // precisa ver o agendamento da empresa em QUALQUER estado para saber que ele
+  // existe (senão um cancelado ou um bloqueio publicado da própria empresa seria
+  // contado como "de fora" e derrubaria o lote). O que se fatura continua sendo
+  // só confirmado/concluído — e nunca o bloqueio de serviço (#6087), que ocupa a
+  // agenda com o preço do serviço sem ser atendimento.
   const faturáveis = (agendamentos ?? []).filter(
     (ag) => !ag.service_block && (ag.status === "confirmed" || ag.status === "completed"),
   );

@@ -1,11 +1,9 @@
 ---
 impacto: nada_mudou
 secao: corrigido
-titulo: Bulk billing skips published service blocks
+titulo: O faturamento em lote não cobra mais bloqueio de agenda publicado
 ---
 
-Time blocked on a service calendar no longer appears in the list of unbilled
-appointments. If a batch still includes a block, billing skips it and processes
-the eligible appointments as usual.
+Publicar um bloqueio de serviço cria, na agenda, uma linha confirmada com o preço do serviço. Essa linha aparecia em **Comandas › Atendimentos sem comanda** como atendimento a faturar, e quem a selecionasse registrava uma venda por um horário que só existia para impedir agendamentos. Agora essa lista deixa os bloqueios de fora, e o faturamento em lote os ignora sem recusar o lote: os atendimentos de verdade do mesmo serviço seguem faturados como antes.
 
-Credit goes to @samirhvbr.
+Crédito: @samirhvbr (#6087).

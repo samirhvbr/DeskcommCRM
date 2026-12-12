@@ -236,7 +236,7 @@ async function listarJanelas(requestId: string, chamador: Chamador): Promise<Res
   ]);
   if (agenda.error) return fail("internal_error", "Não foi possível carregar as janelas.", 500, { requestId });
 
-  // The dialog converts local times with this value. A guess can shift a pause by hours.
+  // A tela converte a hora local com este fuso: um fuso presumido desloca a pausa em horas (#2676).
   const fuso = org.data?.timezone;
   if (org.error || typeof fuso !== "string" || !fusoValido(fuso)) {
     return fail("internal_error", "Não foi possível carregar o fuso da organização.", 500, { requestId });

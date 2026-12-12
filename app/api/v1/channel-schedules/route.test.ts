@@ -292,10 +292,10 @@ describe("DELETE /api/v1/channel-schedules/[id]", () => {
 
 describe("GET /api/v1/channel-schedules", () => {
   it.each([
-    { caso: "failed read", fuso: null, erroFuso: true },
-    { caso: "missing organization", fuso: null, erroFuso: false },
-    { caso: "invalid time zone", fuso: "America/Invalid", erroFuso: false },
-  ])("rejects a schedule lookup with an unavailable time zone ($caso)", async ({ fuso, erroFuso }) => {
+    { caso: "leitura falhou", fuso: null, erroFuso: true },
+    { caso: "organização ausente", fuso: null, erroFuso: false },
+    { caso: "fuso inválido", fuso: "America/Invalid", erroFuso: false },
+  ])("recusa a listagem quando o fuso da organização não está disponível ($caso)", async ({ fuso, erroFuso }) => {
     banco.fuso = fuso;
     banco.erroFuso = erroFuso;
 

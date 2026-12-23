@@ -1,5 +1,6 @@
-/** Validação do upload outbound (Onda 2). Allowlist por categoria + cap 50MB. */
-import { MAX_MEDIA_BYTES } from "@/lib/messaging/media/types";
+/** Validação do upload outbound (Onda 2). Allowlist por categoria + cap MAX_MEDIA_BYTES. */
+import { TIPO_GENERICO, tipoCanonico } from "@/lib/messaging/media/tipo-canonico";
+import { recusaDeAnexoGrande } from "@/lib/messaging/media/types";
 
 export type MessageKind = "image" | "video" | "audio" | "document";
 
@@ -28,6 +29,9 @@ export function isMediaPathInOrganization(path: string, orgId: string): boolean 
 export function isMediaPathOwnedBy(path: string, orgId: string, conversationId: string): boolean {
   const prefixo = `${orgId}/${conversationId}/`;
   if (!path.startsWith(prefixo)) return false;
+  // #5034: o SDK cola o path na URL de assinatura, e a URL normaliza `%2e%2e` em `..`. A régua da
+  // organização já recusa `%`, `?`, `#`, controle e espaço final — o que passa aqui é o que se assina.
+  if (!isMediaPathInOrganization(path, orgId)) return false;
   // O prefixo sozinho não prova posse: `{org}/{conv}/../../{outra}/x` começa certo e,
   // se o Storage resolver o `..`, aponta para o arquivo de outra conversa ou organização.
   // Só segmento de nome comum depois do prefixo — nada de `..`, `.`, vazio ou barra invertida.
@@ -47,7 +51,12 @@ export function isLeadAttachmentPathOwnedBy(path: string, orgId: string, leadId:
   return isMediaPathOwnedBy(path, orgId, `leads/${leadId}`);
 }
 
-const DOCUMENT_MIMES = new Set([
+/**
+ * A allowlist de documentos do upload outbound — exportada porque o bucket do
+ * material da empresa (#4129) promete a MESMA lista, e um teste de invariante
+ * precisa comparar as duas sem uma terceira cópia.
+ */
+export const DOCUMENT_MIMES = new Set([
   "application/pdf",
   "application/msword",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -63,6 +72,30 @@ const DOCUMENT_MIMES = new Set([
 ]);
 
 /**
+ * Alguns navegadores entregam um `File` de imagem com `type` vazio ou genérico,
+ * apesar de o nome preservar uma extensão conhecida. Não é seguro aceitar uma
+ * extensão qualquer: só recuperamos os formatos de imagem que o envio já
+ * conhece, e mantemos o MIME declarado quando ele é específico.
+ */
+const MIME_DE_IMAGEM_PELA_EXTENSAO: Record<string, string> = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+export function mimeParaUpload(mimeDeclarado: string, nomeDoArquivo: string): string {
+  // MIME específico volta na forma canônica, com o codec: a nota de voz do
+  // Firefox depende do `codecs=opus` (ver voice-transcode.ts).
+  const tipo = tipoCanonico(mimeDeclarado);
+  if (tipo !== TIPO_GENERICO) return tipo;
+
+  const extensao = nomeDoArquivo.trim().split(".").at(-1)?.toLowerCase() ?? "";
+  return MIME_DE_IMAGEM_PELA_EXTENSAO[extensao] ?? TIPO_GENERICO;
+}
+
+/**
  * Classe de mídia a partir do MIME — o MESMO corte que a validação do upload
  * faz, exposto para o render.
  *
@@ -75,7 +108,7 @@ const DOCUMENT_MIMES = new Set([
  * o fallback que sempre dá para baixar o arquivo.
  */
 export function kindFromMime(mime: string): MessageKind | null {
-  const base = (mime || "").split(";")[0]!.trim().toLowerCase();
+  const base = tipoCanonico(mime).split(";")[0]!;
   if (base.startsWith("image/")) return "image";
   if (base.startsWith("video/")) return "video";
   if (base.startsWith("audio/")) return "audio";
@@ -90,9 +123,8 @@ export function validateOutboundMedia(mime: string, sizeBytes: number): Ok | Fai
   if (!sizeBytes || sizeBytes <= 0) {
     return { ok: false, code: "validation_failed", message: "Arquivo vazio." };
   }
-  if (sizeBytes > MAX_MEDIA_BYTES) {
-    return { ok: false, code: "payload_too_large", message: "Arquivo acima de 50MB." };
-  }
+  const recusa = recusaDeAnexoGrande(sizeBytes);
+  if (recusa) return { ok: false, code: "payload_too_large", message: recusa };
   const kind = kindFromMime(mime);
   if (kind) return { ok: true, kind };
   return { ok: false, code: "unsupported_media_type", message: "Tipo de arquivo não suportado." };

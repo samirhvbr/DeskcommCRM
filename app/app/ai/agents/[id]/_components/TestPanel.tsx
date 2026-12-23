@@ -1,4 +1,6 @@
 "use client";
+import { ContatoDoTeste } from "./ContatoDoTeste";
+import type { ContatoAutorizadoDoTeste } from "@/lib/ai/agents/contato-do-teste";
 /**
  * TestPanel — dry-run de uma version (S-13.12).
  *
@@ -222,6 +224,7 @@ export function TestPanel({ agent, draft, published, readOnly, channelSessions }
   const [message, setMessage] = React.useState("");
   const [contactName, setContactName] = React.useState("");
   const [contactPhone, setContactPhone] = React.useState("");
+  const [contatoReal, setContatoReal] = React.useState<ContatoAutorizadoDoTeste | null>(null);
   // Etiquetas SIMULADAS da conversa (spec 27): texto separado por vírgula; o servidor normaliza.
   const [contactTags, setContactTags] = React.useState("");
   const [pending, setPending] = React.useState(false);
@@ -252,7 +255,7 @@ export function TestPanel({ agent, draft, published, readOnly, channelSessions }
   const avisoDoNumero = decidirAvisoDoModoDeTeste({
     acesso: acessoDoCanal,
     numerosDeTeste: listaAutorizada.acesso?.test_phone_numbers ?? null,
-    numeroEmTeste: contactPhone,
+    numeroEmTeste: contatoReal?.phone_number ?? contactPhone,
   });
 
   if (!target) {
@@ -283,7 +286,9 @@ export function TestPanel({ agent, draft, published, readOnly, channelSessions }
       // nem volta ao preço. O recorte respeita o teto que a rota impõe.
       const history = historicoDaConversa(turnos);
       if (history.length > 0) body.history = history;
-      if (contactName.trim() || contactPhone.trim()) {
+      if (contatoReal) {
+        body.contact_id = contatoReal.id;
+      } else if (contactName.trim() || contactPhone.trim()) {
         body.sample_contact = {
           ...(contactName.trim() ? { name: contactName.trim() } : {}),
           ...(contactPhone.trim() ? { phone: contactPhone.trim() } : {}),
@@ -366,6 +371,14 @@ export function TestPanel({ agent, draft, published, readOnly, channelSessions }
           />
         </div>
 
+        <ContatoDoTeste
+          value={contatoReal}
+          disabled={pending || readOnly}
+          onChange={(c) => {
+            setContatoReal(c);
+            setTurnos([]);
+          }}
+        />
         <div className="grid grid-cols-2 gap-2">
           <div className="space-y-2">
             <Label htmlFor="test-name">{t("Nome (opcional)")}</Label>
@@ -374,7 +387,7 @@ export function TestPanel({ agent, draft, published, readOnly, channelSessions }
               value={contactName}
               onChange={(e) => setContactName(e.target.value)}
               placeholder="Maria"
-              disabled={pending || readOnly}
+              disabled={pending || readOnly || !!contatoReal}
             />
           </div>
           <div className="space-y-2">
@@ -384,7 +397,7 @@ export function TestPanel({ agent, draft, published, readOnly, channelSessions }
               value={contactPhone}
               onChange={(e) => setContactPhone(e.target.value)}
               placeholder={telefoneExemplo}
-              disabled={pending || readOnly}
+              disabled={pending || readOnly || !!contatoReal}
             />
           </div>
         </div>
@@ -495,11 +508,9 @@ export function TestPanel({ agent, draft, published, readOnly, channelSessions }
                     {x.message}
                   </p>
                 ))}
-                {result.impediments?.map((x, i) => (
-                  <p role="status" key={i}>
-                    {x.message}
-                  </p>
-                ))}
+                {/* #4592 — os vetos saem no card do TURNO que os levou
+                    (`TurnoDoTesteCard`), com o código da trava; repetir aqui a
+                    mesma frase do último turno só duplicava o aviso na tela. */}
               </div>
             ) : result.guardrails ? (
               <Verificacoes g={result.guardrails} />
@@ -525,6 +536,13 @@ function TurnoDoTesteCard({ turno, indice }: { turno: TurnoDoTeste; indice: numb
   const resposta = resultado.final_text?.trim() ?? "";
   const ferramentas = resultado.ferramentas ?? [];
   const propostas = resultado.proposals ?? [];
+  /**
+   * Os vetos das travas neste turno (#4592). É o único lugar em que o texto
+   * barrado aparece com o CÓDIGO da trava: antes só existia em `impediments` na
+   * resposta da API, e quem testava não distinguia "o agente errou a frase" de
+   * "a trava cortou a frase certa".
+   */
+  const impedimentos = resultado.impediments ?? [];
   return (
     <div
       data-testid={`teste-turno-${indice}`}
@@ -576,6 +594,27 @@ function TurnoDoTesteCard({ turno, indice }: { turno: TurnoDoTeste; indice: numb
                 <Badge variant="secondary" className="font-mono text-xs">
                   {p.tool}
                 </Badge>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {impedimentos.length > 0 ? (
+        <div
+          data-testid={`teste-vetos-${indice}`}
+          className="space-y-1 rounded-md border border-destructive/50 bg-destructive/5 p-2 text-xs"
+        >
+          <p className="font-medium text-destructive">{t("Vetado pela trava antes de enviar")}</p>
+          <p className="text-muted-foreground">
+            {t(
+              "O agente escreveu esta resposta, mas a verificação de envio a barrou: o texto não chegaria ao cliente. O código abaixo identifica a trava que cortou.",
+            )}
+          </p>
+          <ul className="space-y-1">
+            {impedimentos.map((x, i) => (
+              <li key={`${x.code}-${i}`}>
+                <span className="font-mono">{x.code}</span>
+                <span className="text-muted-foreground"> — {x.message}</span>
               </li>
             ))}
           </ul>

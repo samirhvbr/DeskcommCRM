@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { audit } from "@/lib/audit";
 import { requireRole } from "@/lib/auth/require-role";
 import { requireSupportWrite } from "@/lib/impersonate/support";
 import { createClient } from "@/lib/supabase/server";
@@ -13,11 +14,16 @@ vi.mock("@/lib/supabase/server", () => ({ createClient: vi.fn() }));
 vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: vi.fn() }));
 vi.mock("@/lib/audit", () => ({ audit: vi.fn(async () => undefined) }));
 vi.mock("@/lib/instalacao/modulos", () => ({ moduloLigado: vi.fn(async () => true) }));
+vi.mock("@/lib/ai/dispatcher/rate-limit", () => ({ checkRateLimit: vi.fn() }));
+vi.mock("@/lib/mcp/auth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/mcp/auth")>()),
+  validateBearerToken: vi.fn(),
+}));
 
 const ORG_ID = "22222222-2222-4222-8222-222222222222";
 const USER_ID = "11111111-1111-4111-8111-111111111111";
 
-function montarMundo(storedProposals: Record<string, unknown> = {}) {
+function montarMundo(storedProposals: Record<string, unknown> = {}, readError = false) {
   vi.mocked(requireRole).mockResolvedValue({
     ok: true,
     user: { id: USER_ID, idioma: "pt-BR" },
@@ -32,7 +38,9 @@ function montarMundo(storedProposals: Record<string, unknown> = {}) {
       return {
         select: () => ({
           eq: () => ({
-            single: async () => ({ data: { settings }, error: null }),
+            single: async () => readError
+              ? { data: null, error: { message: "timeout" } }
+              : { data: { settings }, error: null },
           }),
         }),
         update: (patch: Record<string, unknown>) => ({
@@ -53,7 +61,7 @@ function montarMundo(storedProposals: Record<string, unknown> = {}) {
     },
     async GET() {
       const { GET } = await import("./route");
-      const res = await GET();
+      const res = await GET(new Request("http://x") as never);
       return { status: res.status, body: await res.clone().json() };
     },
     async PATCH(corpo: unknown) {
@@ -73,6 +81,13 @@ function montarMundo(storedProposals: Record<string, unknown> = {}) {
 describe("GET /api/v1/settings/proposals", () => {
   beforeEach(() => vi.restoreAllMocks());
 
+  it("does not present default settings as saved values on a failed read", async () => {
+    const res = await montarMundo({}, true).GET();
+    expect(res.status).toBe(500);
+    expect(res.body.error.code).toBe("internal_error");
+    expect(res.body.data).toBeUndefined();
+  });
+
   it("sem followup_dias gravado: devolve o default 3 (N2)", async () => {
     const mundo = montarMundo({ enabled: true, default_valid_days: 15, default_conditions: null });
     const res = await mundo.GET();
@@ -90,6 +105,16 @@ describe("GET /api/v1/settings/proposals", () => {
 
 describe("PATCH /api/v1/settings/proposals", () => {
   beforeEach(() => vi.restoreAllMocks());
+
+  it("does not replace the organization settings when the merge input is unavailable", async () => {
+    vi.mocked(audit).mockClear();
+    const mundo = montarMundo({ followup_dias: 7 }, true);
+    const res = await mundo.PATCH({ enabled: true, default_valid_days: 20, default_conditions: null });
+    expect(mundo.gravado).toBeNull();
+    expect(audit).not.toHaveBeenCalled();
+    expect(res.status).toBe(500);
+    expect(res.body.error.code).toBe("internal_error");
+  });
 
   it("grava followup_dias (N2)", async () => {
     const mundo = montarMundo({ enabled: true, default_valid_days: 15, default_conditions: null });
@@ -121,7 +146,8 @@ describe("módulo Propostas desligado na INSTALAÇÃO (doc 79)", () => {
     const res = await mundo.PATCH({ enabled: true, default_valid_days: 15, default_conditions: null });
     expect(res.status).toBe(404);
     expect(mundo.gravado).toBeNull();
-    expect(moduloLigado).toHaveBeenCalledWith(expect.anything(), "propostas");
+    // #4871: o gate pergunta pela EMPRESA do request, não só pela instalação.
+    expect(moduloLigado).toHaveBeenCalledWith(expect.anything(), "propostas", ORG_ID);
     vi.mocked(moduloLigado).mockResolvedValue(true);
   });
 });

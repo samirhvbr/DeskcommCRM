@@ -209,17 +209,17 @@ type EntradaDeMarca = {
 
 const MARCA_CONGELADA: Record<string, EntradaDeMarca> = {
   // ─── PROTOCOLO — contrato de fio. Renomear quebra integração alheia. ───
-  "lib/ai/pontos/pkce-da-assinatura.ts": {
-    categoria: "PROTOCOLO",
-    motivo:
-      "`agent_name_hint` identifica o aplicativo auto-hospedado durante a autorização SIWC da OpenAI; não é o nome apresentado nas telas do CRM. O fluxo de login depende deste identificador de produto.",
-    marcas: ["deskcommcrm"],
-  },
   "lib/webhooks/assinatura.ts": {
     categoria: "PROTOCOLO",
     motivo:
       "header que o webhook de ENTRADA exige de quem envia. Renomear invalida a assinatura de todo integrador já configurado, e o sintoma para ele é 401 sem explicação. A rota que confere e a tela que ensina importam ESTA constante — o literal não se repete mais em nenhuma das duas",
     marcas: ["x-deskcomm-signature"],
+  },
+  "lib/hotelaria/cabecalho.ts": {
+    categoria: "PROTOCOLO",
+    motivo:
+      "header do segredo que o webhook da HOTELARIA aceita de quem não sabe assinar (PMS como a Cloudbeds, Zapier, Make). É configurado uma vez no sistema do hotel; renomear faz toda entrega voltar 401. A rota, o teste e a tela da aba Conexão importam ESTA constante (mora fora de autenticacao.ts para o navegador poder importá-la sem node:crypto)",
+    marcas: ["x-deskcomm-segredo"],
   },
   "lib/automation/actions/call-webhook.ts": {
     categoria: "PROTOCOLO",
@@ -364,8 +364,8 @@ const MARCA_CONGELADA: Record<string, EntradaDeMarca> = {
   "lib/branding.ts": {
     categoria: "PADRAO",
     motivo:
-      "é a DEFINIÇÃO de DEFAULT_APP_NAME — o valor que aparece quando o operador não configurou marca nenhuma. Se esta linha sumir, some o padrão",
-    marcas: ["deskcommcrm"],
+      "é a DEFINIÇÃO da identidade padrão do produto, em um lugar só: o NOME (DEFAULT_APP_NAME, o valor que aparece quando o operador não configurou marca nenhuma) e o ENDEREÇO do repositório (ENDERECO_DO_PROJETO, que não é exportado e só sai por `enderecoDoPedidoDeEstrela`, atrás de `marcaEhADoProduto`). Se uma das duas linhas sumir, some o padrão — e qualquer outro arquivo com o endereço reprova no caso `PRODUTO` da catraca de host",
+    marcas: ["deskcommcrm", "deskcommcrm"],
   },
   // `lib/video/jitsi.ts` ficou DE FORA por decisão do review do #2441: ele
   // prefixa a sala do Jitsi com `sala-`, neutro. O link é repassado no chat e
@@ -857,11 +857,26 @@ type CategoriaDeHost =
    * reconhecimento sem esconder destino nenhum, porque dado nenhum vai para
    * lá. Cresce por decisão escrita, como as demais fechadas.
    */
-  | "RECONHECIMENTO";
+  | "RECONHECIMENTO"
+  /**
+   * O endereço do PRÓPRIO projeto. Só pode ser exibido atrás de
+   * `marcaEhADoProduto` — numa instalação com marca do revendedor ele não
+   * aparece, pela mesma regra que esconde o logo do produto. Mora num arquivo
+   * só (`lib/branding.ts`, constante não exportada). NÃO cresce: é uma exceção
+   * nomeada de um host, fixada por nome no caso de baixo, e não uma porta para
+   * o próximo link do produto.
+   */
+  | "PRODUTO";
 
 type EntradaDeHost = { categoria: CategoriaDeHost; motivo: string };
 
 const HOSTS_DECLARADOS: Record<string, EntradaDeHost> = {
+  // ── o próprio projeto: exceção nomeada, um host, uma constante ──
+  "github.com": {
+    categoria: "PRODUTO",
+    motivo:
+      "repositório do produto, no pedido de estrela (pedir a estrela dentro do produto é decisão do dono, registrada no doc de decisão 572, de 21/12/2026): o produto nunca chama o host, quem abre o link é o dono da instalação. Sai só de `enderecoDoPedidoDeEstrela` (`lib/branding.ts`), que devolve `null` se a marca da instalação ou a da organização não é a do produto — o cliente de um revendedor nunca vê este endereço. O canal de recados (`lib/recados/destinos.ts`) só VALIDA o link de um aviso contra este endereço, por `caminhoNoRepositorioDoProduto`, sem repeti-lo; com marca própria o link não vai à tela (`lib/recados/painel.ts`).",
+  },
   // ── amostra de FORMATO: chega à tela como prévia, não é destino de chamada ──
   "loja.exemplo": {
     categoria: "AMOSTRA",
@@ -872,6 +887,23 @@ const HOSTS_DECLARADOS: Record<string, EntradaDeHost> = {
     categoria: "CONSOLE",
     motivo:
       "é o serviço da conta ChatGPT que o operador abre para conectar a assinatura. O produto não faz requests para este host; a consulta do catálogo e a inferência SIWC usam a API pública oficial em api.openai.com.",
+  },
+  // ── Proxy de saída (#4916, F3/F5): o eco de IP que prova a saída ──
+  "api.ipify.org": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "eco de IP público usado SÓ no clique de \"Testar proxy\" (`lib/channels/saida-pelo-proxy.ts`): é para onde o produto fala para saber por qual endereço a requisição saiu, direto e pelo proxy do número — sem resposta dele não há como provar que o tráfego passou pelo proxy. Devolve só o IP; sem chave, sem restrição de uso comercial e sem identificador da instalação (o request leva só o IP de quem chamou, como qualquer requisição HTTP). Endereço sobrescrevível por `PROXY_ECHO_URL` — quem não quiser falar com este host, ou quiser a cidade, aponta o eco da própria infraestrutura. Nenhum caminho quente chama: receber mensagem, listar números e abrir Conexões não disparam requisição.",
+  },
+  // ── Módulo opcional `amigo` (#4227): a API do sistema de clínicas ──
+  "amigobot-api.amigoapp.com.br": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "API do sistema de clínicas Amigo, origem FIXA do transporte (`lib/amigo/transport.ts`): só é chamada com o módulo `amigo` instalado e um token cadastrado pela empresa. Não há campo para URL livre — o host fixo é o que impede a credencial de ir a outro destino.",
+  },
+  "api.feegow.com": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "API oficial do Feegow, origem fixa em `lib/feegow/cliente.ts`. O CRM usa o token da clínica e recusa redirecionamentos.",
   },
   // ── Web Push: o serviço de push do navegador, destino do envio ──
   "fcm.googleapis.com": {
@@ -922,6 +954,34 @@ const HOSTS_DECLARADOS: Record<string, EntradaDeHost> = {
     categoria: "FORNECEDOR",
     motivo:
       "endpoint da API da Scavio que busca os lugares do Google Maps (`lib/prospecting/provedor-scavio.ts`), só para a organização que escolheu `scavio` em `settings.prospecting.provider`. É o destino do request, com a chave da PRÓPRIA organização — trocar pelo domínio do revendedor quebraria a chamada.",
+  },
+  // ── prospecção: provedor `serper`, escolhido por organização ──
+  "google.serper.dev": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "endpoint da API da Serper que busca os lugares do Google Maps (`lib/prospecting/provedor-serper.ts`), só para a organização que escolheu `serper` em `settings.prospecting.provider`. É o destino do request, com a chave da PRÓPRIA organização — trocar pelo domínio do revendedor quebraria a chamada.",
+  },
+  // ── prospecção: o mapa com raio da busca (`app/app/prospecting/_mapa-da-busca.tsx`) ──
+  "nominatim.openstreetmap.org": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "geocodificação do OpenStreetMap que o NAVEGADOR consulta no mapa da busca da Prospecção (`app/app/prospecting/_mapa-da-busca.tsx`): o ponto clicado vira nome de bairro e o botão \"Achar a cidade no mapa\" vira ponto. Só quando a pessoa abre o mapa e clica; o servidor não chama.",
+  },
+  "www.openstreetmap.org": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "link da atribuição \"© OpenStreetMap\" no canto do mapa da busca da Prospecção (`app/app/prospecting/_mapa-da-busca.tsx`), que a política de uso dos blocos exige apontar para a página de direitos. É um link que a pessoa clica; nem o navegador nem o servidor o chamam sozinhos.",
+  },
+  "tile.openstreetmap.org": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "servidor de blocos do OpenStreetMap que o NAVEGADOR baixa para desenhar o mapa da busca da Prospecção (`app/app/prospecting/_mapa-da-busca.tsx`). Só quando a pessoa liga a busca por raio; o servidor não chama.",
+  },
+  // ── canal de recados: o arquivo assinado e o destino dos avisos ──
+  "raw.githubusercontent.com": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "onde mora o arquivo de recados (`lib/recados/busca.ts`, repositório de nome neutro `melgarafael/recados`). É o destino do ÚNICO pedido do canal: sob demanda, no máximo a cada 6 h, só com o canal ligado e depois da estreia, sem cookie nem versão. O conteúdo só vale com assinatura Ed25519 de uma chave embutida; `RECADOS_ORIGEM` troca a origem (e2e, fork).",
   },
   // ── identificador de fio: NÃO é destino de chamada nem texto de tela ──────
   "s.whatsapp.net": {
@@ -975,15 +1035,50 @@ const HOSTS_DECLARADOS: Record<string, EntradaDeHost> = {
     motivo:
       "endpoint da Requesty (roteador OpenAI-compatível) no registry de produção, no runtime de ensaio, no validador de chave e na prova de crédito. É o destino do request, não texto de interface.",
   },
+  "api.aimlapi.com": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "endpoint da AI/ML API (agregador OpenAI-compatível) no registry de produção, no runtime de ensaio, no validador de chave e na prova de crédito. É o destino do request, não texto de interface.",
+  },
   "generativelanguage.googleapis.com": {
     categoria: "FORNECEDOR",
     motivo:
       "endpoint da API Gemini (visão e tradução). Domínio do fornecedor, sem alternativa que não seja proxy nosso.",
   },
+  "connect.facebook.net": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "SDK JavaScript do Facebook que abre a janela do Embedded Signup em Conexões › API Oficial (`components/connections/ConectarPeloFacebook.tsx`, #4074). É o único jeito que a Meta oferece de abrir essa janela — contrato do fornecedor, não escolha nossa.",
+  },
   "graph.facebook.com": {
     categoria: "FORNECEDOR",
     motivo:
       "endpoint da Graph API do WhatsApp Cloud — 6 arquivos: envio de template, sincronização de modelos, validação de credencial, conversões e insights. É contrato da Meta, não escolha nossa.",
+  },
+  "api.telegram.org": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "endpoint da Bot API do Telegram (canal nativo do #3440): é para onde `lib/channels/bot/credentials.ts` envia `sendMessage` e registra o webhook. Endpoint padrão fixo de propósito — instalação que não configura nada tem de funcionar —, com override por TELEGRAM_API_BASE_URL para a prova em tela.",
+  },
+  "graph.microsoft.com": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "API da Microsoft que a agenda do Outlook lê (#1754). O aplicativo é do cliente; o domínio é do fornecedor.",
+  },
+  "teams.microsoft.com": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "endereço da reunião do Teams que o Graph devolve; o CRM só aceita o link se for deste domínio (`lib/agenda/microsoft/escrita.ts`, #1754).",
+  },
+  "teams.live.com": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "endereço de reunião do Teams de conta pessoal; só é aceito como link se for deste domínio (`lib/agenda/microsoft/escrita.ts`, #1754).",
+  },
+  "login.microsoftonline.com": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "consentimento e token do OAuth da Microsoft para a agenda do Outlook (`lib/agenda/microsoft/oauth.ts`).",
   },
   "www.googleapis.com": {
     categoria: "FORNECEDOR",
@@ -1024,6 +1119,16 @@ const HOSTS_DECLARADOS: Record<string, EntradaDeHost> = {
     motivo:
       "endpoint do SANDBOX do Asaas (`lib/cobranca/provedores/asaas.ts`): a chave `$aact_hmlg_` do dono só funciona aqui, e é com ela que ele testa antes de publicar.",
   },
+  "cobrancas.api.efipay.com.br": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "endpoint de PRODUÇÃO da API de cobranças do Efi Bank (`lib/cobranca/provedores/efi.ts`): Pix e boleto recorrentes com que o DONO da instalação cobra as empresas dele, com a credencial Efi DELE. Destino do request, não marca.",
+  },
+  "cobrancas-h.api.efipay.com.br": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "endpoint de HOMOLOGAÇÃO da API de cobranças do Efi Bank (`lib/cobranca/provedores/efi.ts`): o par de credenciais de teste do dono só funciona aqui, e é com ele que ele testa antes de publicar.",
+  },
   "www.tiendanube.com": {
     categoria: "FORNECEDOR",
     motivo:
@@ -1038,6 +1143,11 @@ const HOSTS_DECLARADOS: Record<string, EntradaDeHost> = {
     categoria: "FORNECEDOR",
     motivo:
       "endpoint padrão do canal parceiro que espelha a Cloud API (recorte do #1130), com override por DATAFY_API_BASE_URL. É o destino das chamadas de envio e de validação do token — e o canal só existe numa instalação que o liga (DATAFY_ENABLED).",
+  },
+  "api.twilio.com": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "API do fornecedor do canal de SMS (#4415): destino do envio e da sonda de saúde do número (`lib/channels/sms/twilio.ts`). Fixo de propósito, como o do canal parceiro: é o único endereço da API, e instalação que conecta SMS não configura host nenhum.",
   },
   // ── painel do fornecedor: texto de tela apontando para o endereço DELE ────
   "platform.openai.com": {
@@ -1063,6 +1173,16 @@ const HOSTS_DECLARADOS: Record<string, EntradaDeHost> = {
     categoria: "CONSOLE",
     motivo:
       "painel onde o usuário gera a PRÓPRIA chave da DeepSeek (`ondePegarAChave` em lib/ai/pontos/provedores.ts). Endereço do fornecedor, não nosso.",
+  },
+  "cdn.deepseek.com": {
+    categoria: "CONSOLE",
+    motivo:
+      "documento do fornecedor: é a política de privacidade da DeepSeek que `fonteDoPais` (lib/ai/pontos/provedores.ts) cita como prova do país de processamento. A tela (`OndeOTextoEProcessado.tsx`) só monta o link com a URL deste catálogo — o produto NUNCA busca o host, quem abre é a pessoa que quer ler a fonte. Endereço do fornecedor, não nosso: trocar pelo domínio do revendedor faria o link não provar nada.",
+  },
+  "aimlapi.com": {
+    categoria: "CONSOLE",
+    motivo:
+      "painel onde o usuário gera a PRÓPRIA chave da AI/ML API (`ondePegarAChave` em lib/ai/pontos/provedores.ts, `/app/keys`). Endereço do fornecedor, não nosso.",
   },
   "app.requesty.ai": {
     categoria: "CONSOLE",
@@ -1094,6 +1214,11 @@ const HOSTS_DECLARADOS: Record<string, EntradaDeHost> = {
     motivo:
       "o encurtador de link do próprio WhatsApp, num exemplo de link GERADO pela tela de Conversões (issue #924): é o formato que quem opera vai colar no botão da landing page. Não é destino de chamada — o produto nunca fala com `wa.me`; quem abre o link é o visitante do site, no navegador dele. E não é marca nossa que um revendedor troque: o endereço é da Meta, e trocá-lo faria o link não abrir conversa nenhuma. Fica AMOSTRA porque chega à TELA, que é a razão de a régua exigir declaração em vez de silêncio.",
   },
+  "web.whatsapp.com": {
+    categoria: "AMOSTRA",
+    motivo:
+      "destino do link de captura do Google Ads quando quem clicou está no computador (#5352): o CRM monta o endereço e responde 302, mas quem abre é o navegador do visitante — o produto nunca fala com este host. É o mesmo caso do `wa.me` ao lado, que atende o celular: o endereço é da Meta, e trocá-lo faria o link não abrir conversa nenhuma.",
+  },
   "meusistema.com": {
     categoria: "AMOSTRA",
     motivo:
@@ -1108,6 +1233,20 @@ const HOSTS_DECLARADOS: Record<string, EntradaDeHost> = {
     categoria: "AMOSTRA",
     motivo:
       "placeholder do campo de base URL de gateway OpenAI-compatible na tela de provedores: amostra do formato aceito.",
+  },
+  // Refs #4727: o #4713 abriu um SEGUNDO campo de base URL na mesma tela (o do
+  // serviço de transcrição da própria organização, `modeloLivre`) e o
+  // placeholder dele diz `https://seu-gateway.exemplo/v1`. Medi a natureza:
+  // é amostra de FORMATO no campo em que a organização digita o endereço dela —
+  // não é destino de chamada (o código nunca fala com esse host; o endereço real
+  // vem do binding salvo), não é painel de fornecedor e não é domínio nosso, de
+  // contribuidor nem de cliente. Mesma classe do `mi-gateway.ejemplo.com` do
+  // campo vizinho, e é por isso que `exemplo`/`ejemplo` ficam FORA de
+  // TLDS_RESERVADOS: amostra que chega à tela se declara, não se apaga.
+  "seu-gateway.exemplo": {
+    categoria: "AMOSTRA",
+    motivo:
+      "placeholder do campo de base URL do serviço de transcrição compatível com OpenAI (`app/app/ai/providers/_components/PainelDeProvedores.tsx`, #4713): mostra o FORMATO do endereço que a organização vai digitar. O produto não faz requisição para este host — o endereço que vale é o do binding salvo por ela —, e ele não existe de verdade: é amostra de tela, no mesmo sentido do `mi-gateway.ejemplo.com` do campo vizinho.",
   },
   "meet.jit.si": {
     categoria: "AMOSTRA",
@@ -1176,6 +1315,11 @@ const HOSTS_DECLARADOS: Record<string, EntradaDeHost> = {
     motivo:
       "marca agregador e conta como link social no raio-X. Nunca chamada, nunca exibida (a tela mostra o rótulo traduzido).",
   },
+  "fb.com": {
+    categoria: "RECONHECIMENTO",
+    motivo:
+      "apelido curto do Facebook publicado em `socials`: o rótulo da rede na 1ª mensagem sai do host (`lib/prospecting/sinais-da-empresa.ts`). Nunca chamado, nunca exibido como endereço — o prompt recebe `Facebook: <url>`.",
+  },
   "google.com": {
     categoria: "RECONHECIMENTO",
     motivo:
@@ -1211,10 +1355,30 @@ const HOSTS_DECLARADOS: Record<string, EntradaDeHost> = {
     motivo:
       "assinatura de HTML do Wix no raio-X. Nunca chamada, nunca exibida.",
   },
+  "tiktok.com": {
+    categoria: "RECONHECIMENTO",
+    motivo:
+      "rede social reconhecida pelo host em `socials` (planilha importada e links do site): vira o rótulo `TikTok` na 1ª mensagem. Nunca chamada, nunca exibida como endereço.",
+  },
+  "music.youtube.com": {
+    categoria: "RECONHECIMENTO",
+    motivo:
+      "forma de link de vídeo aceita por `extrairIdDoVideoDoYoutube` (comentários do YouTube, #5756): o host do link colado só é comparado para extrair o id. Nunca chamada, nunca exibida.",
+  },
   "wordpress.com": {
     categoria: "RECONHECIMENTO",
     motivo:
       "assinatura de construtor (WordPress.com gratuito): URL final contendo o domínio vira o rótulo. Nunca chamada, nunca exibida.",
+  },
+  "youtube.com": {
+    categoria: "RECONHECIMENTO",
+    motivo:
+      "rede social reconhecida pelo host em `socials` (planilha importada e links do site): vira o rótulo `YouTube` na 1ª mensagem. Nunca chamada, nunca exibida como endereço.",
+  },
+  "youtube-nocookie.com": {
+    categoria: "RECONHECIMENTO",
+    motivo:
+      "forma de link de vídeo (embed sem cookie) aceita por `extrairIdDoVideoDoYoutube` (comentários do YouTube, #5756): o host só é comparado para extrair o id. Nunca chamada, nunca exibida.",
   },
 };
 
@@ -1337,6 +1501,7 @@ describe("catraca de host de terceiro no código que embarca", () => {
       "PROTOCOLO",
       "AUTORIDADE",
       "RECONHECIMENTO",
+      "PRODUTO",
     ];
     for (const [host, entrada] of Object.entries(HOSTS_DECLARADOS)) {
       expect(categorias, `${host}: categoria desconhecida`).toContain(entrada.categoria);
@@ -1362,6 +1527,9 @@ describe("catraca de host de terceiro no código que embarca", () => {
         "o crescimento tem de ser uma decisão escrita aqui — não mais uma linha na lista.",
     ).toEqual([
       "000000000000-xxxxxxxx.apps.googleusercontent.com",
+      // Decisão escrita: painel de chaves da AI/ML API, o mesmo caso da
+      // Requesty (o link "Onde pegar a chave" da tela de Credenciais).
+      "aimlapi.com",
       "aistudio.google.com",
       // Decisão escrita (spec 24, auditoria de site): agregador de bio-links,
       // marca agregador sem fetch — nunca chamado, nunca exibido.
@@ -1384,6 +1552,11 @@ describe("catraca de host de terceiro no código que embarca", () => {
       // Decisão escrita (spec 24, auditoria de site): agregador de bio-links,
       // marca agregador sem fetch — nunca chamado, nunca exibido.
       "carrd.co",
+      // Decisão escrita: o host é a CDN onde a DeepSeek publica a política de
+      // privacidade que `fonteDoPais` cita como prova do país de processamento.
+      // O produto não fala com ele — a tela monta o link da fonte e quem abre é
+      // a pessoa. CONSOLE porque é documento do fornecedor, não destino nosso.
+      "cdn.deepseek.com",
       // A pessoa abre o produto ChatGPT para autenticar a conta; o CRM chama
       // apenas `api.openai.com` no fluxo SIWC.
       "chatgpt.com",
@@ -1399,6 +1572,19 @@ describe("catraca de host de terceiro no código que embarca", () => {
       // como link social no raio-X — nunca chamada, nunca exibida (a tela mostra
       // o rótulo traduzido).
       "facebook.com",
+      // Decisão escrita (#4459): `fb.com`, `tiktok.com` e `youtube.com` entram
+      // como RECONHECIMENTO, não como FORNECEDOR — o produto NÃO fala com eles.
+      // `lib/prospecting/sinais-da-empresa.ts` lê o host da URL já coletada em
+      // `socials` (planilha importada, links do site) só para escrever o NOME da
+      // rede na 1ª mensagem; a tela e o prompt recebem o rótulo, nunca o host
+      // como destino de chamada. Mesma classe dos três vizinhos desta lista.
+      "fb.com",
+      // Decisão escrita (doc de decisão 572, de 21/12/2026, onde o dono
+      // responde se o produto pede a estrela): o repositório do produto no
+      // pedido de estrela, categoria PRODUTO. Ver o caso "PRODUTO é um host
+      // só" logo abaixo. O canal de recados valida o link de um aviso contra
+      // o mesmo endereço, sem repeti-lo (`caminhoNoRepositorioDoProduto`).
+      "github.com",
       // Decisão escrita (spec 24, auditoria de site): substring `google.com/maps`
       // comparada no HTML para detectar endereço/mapa — nunca chamada por causa
       // desta regra, nunca exibida.
@@ -1432,6 +1618,8 @@ describe("catraca de host de terceiro no código que embarca", () => {
       "meet.jit.si",
       "meusistema.com",
       "mi-gateway.ejemplo.com",
+      // Ver a decisão escrita em `youtube-nocookie.com` (#5756).
+      "music.youtube.com",
       // Decisão escrita: a política de privacidade (`app/legal/privacy/page.tsx`) manda a
       // pessoa revogar o acesso ao Google em `/permissions`, que é onde o Google exige
       // que o texto aponte. O produto não fala com o host — quem abre o link é a pessoa
@@ -1447,6 +1635,12 @@ describe("catraca de host de terceiro no código que embarca", () => {
       // protocolo manda. Entrou aqui porque a régua nova do #914 passou a
       // enxergá-lo, e não porque o produto ganhou host novo.
       "s.whatsapp.net",
+      // Decisão escrita (Refs #4727): amostra de FORMATO no segundo campo de
+      // base URL da tela de provedores, o do serviço de transcrição da própria
+      // organização (#4713). Mesma classe do `mi-gateway.ejemplo.com` acima:
+      // a organização digita o endereço dela, o produto nunca fala com este
+      // host, e o host não existe (`.exemplo` é nome de exemplo, não destino).
+      "seu-gateway.exemplo",
       // Decisão escrita (spec 24, auditoria de site): assinatura de construtor
       // (Google Sites) — nunca chamada, nunca exibida.
       "sites.google.com",
@@ -1456,11 +1650,18 @@ describe("catraca de host de terceiro no código que embarca", () => {
       // Decisão escrita (spec 24, auditoria de site): assinatura de HTML do
       // Wix no raio-X — nunca chamada, nunca exibida.
       "static.wixstatic.com",
+      // Ver a decisão escrita em `fb.com`: mesma classe, mesmo módulo, o rótulo
+      // da rede na 1ª mensagem.
+      "tiktok.com",
       "tusitio.com",
       // Exemplo de link do WhatsApp gerado pela tela de Conversões (#924). Está
       // aqui, e não em FORNECEDOR, porque o produto NÃO fala com esse host: quem
       // abre o link é o visitante do site. Crescimento escrito, como a regra pede.
       "wa.me",
+      // Mesma decisão escrita de `wa.me`, um degrau acima: é o destino do
+      // link de captura no computador (#5352). Quem abre é o navegador de
+      // quem clicou; o produto só responde o 302.
+      "web.whatsapp.com",
       // Decisão escrita (spec 24, auditoria de site): assinatura de construtor
       // (WordPress.com gratuito) — nunca chamada, nunca exibida.
       "wordpress.com",
@@ -1469,7 +1670,45 @@ describe("catraca de host de terceiro no código que embarca", () => {
       // AUTORIDADE, porque não é painel, amostra nem plataforma: é o endereço
       // a que a lei manda o titular ir. País novo com lei revisada traz a sua.
       "www.cnpd.pt",
+      // Decisão escrita (#5756): o leitor de comentários do YouTube aceita o
+      // link do vídeo como a pessoa o copia, e estas são formas reais desse
+      // link. O código só compara o host para extrair o id do vídeo; quem fala
+      // com o YouTube é `www.googleapis.com`, já FORNECEDOR. Mesma classe de
+      // `youtube.com`: reconhecimento, nunca chamada.
+      "youtube-nocookie.com",
+      // Ver a decisão escrita em `fb.com`: mesma classe, mesmo módulo, o rótulo
+      // da rede na 1ª mensagem.
+      "youtube.com",
     ]);
+  });
+
+  it("PRODUTO é um host só, e o endereço do projeto mora num arquivo só", () => {
+    // A categoria é uma exceção nomeada, não uma porta: um segundo host nela, ou
+    // o endereço copiado para outro arquivo, deixaria de passar por
+    // `enderecoDoPedidoDeEstrela` — e é essa função que esconde o endereço
+    // quando a marca não é a do produto.
+    const doProduto = Object.entries(HOSTS_DECLARADOS)
+      .filter(([, entrada]) => entrada.categoria === "PRODUTO")
+      .map(([host]) => host);
+    expect(doProduto).toEqual(["github.com"]);
+    expect(encontrados.get("github.com")).toEqual(["lib/branding.ts"]);
+
+    // `alvos` = o código que EMBARCA (sem fixture de teste): a fixture do
+    // CHANGELOG em `lib/system/changelog.test.ts` cita o repositório e já está
+    // congelada como DEV na catraca de marca.
+    const ondeEsta = alvos
+      .map((arquivo) => ({
+        arquivo,
+        vezes: linhasQueContam(fs.readFileSync(path.join(RAIZ, arquivo), "utf8")).filter((l) =>
+          /github\.com\/melgarafael\/deskcommcrm/i.test(l),
+        ).length,
+      }))
+      .filter((x) => x.vezes > 0);
+    expect(
+      ondeEsta,
+      "o endereço do repositório apareceu fora da constante de lib/branding.ts. " +
+        "Importe `enderecoDoPedidoDeEstrela` em vez de repetir o endereço.",
+    ).toEqual([{ arquivo: "lib/branding.ts", vezes: 1 }]);
   });
 
   it("o filtro de fixture e a fronteira do app/design funcionam", () => {

@@ -3,6 +3,37 @@
 Este registro descreve nossas entregas. O changelog do Deskcomm original
 continua em [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
+## 0.3.0 — 2026-12-23
+
+### Base importada
+
+- Deskcomm `1.174.1`, com a `main` fixada em
+  [`07c7ae0f16eb2bfc0818394c2274dba63185d37c`](https://github.com/melgarafael/DeskcommCRM/commit/07c7ae0f16eb2bfc0818394c2274dba63185d37c),
+  65 commits após a release. São 8.280 commits e 74 releases desde a base
+  anterior, a `1.109.0` em `f7c5bae00`.
+- O merge entrou sem conflito e nenhum commit do upstream foi reescrito.
+
+### Correções próprias
+
+- Os seis PRs que a `0.2.0` trazia antes do merge no upstream já integram essa
+  base: [#4483](https://github.com/melgarafael/DeskcommCRM/pull/4483), [#4485](https://github.com/melgarafael/DeskcommCRM/pull/4485), [#4486](https://github.com/melgarafael/DeskcommCRM/pull/4486), [#4496](https://github.com/melgarafael/DeskcommCRM/pull/4496), [#4501](https://github.com/melgarafael/DeskcommCRM/pull/4501) e [#4506](https://github.com/melgarafael/DeskcommCRM/pull/4506).
+- O [#6935](https://github.com/melgarafael/DeskcommCRM/pull/6935) também: a base é o commit de merge dele.
+- O fork não tem mais diferença de código em relação ao upstream. Restam os sete
+  arquivos de identificação: `version.md`, `docs/fork/README.md`, este
+  changelog, `scripts/fork-version.mjs` e os trechos do fork em `AGENTS.md`,
+  `CLAUDE.md` e `README.md`.
+
+### Validação
+
+- `node scripts/fork-version.mjs` aceitou as novas referências.
+- `pnpm cercas` sobre a árvore integrada: 5.516 testes passaram, dois foram
+  ignorados e um falhou. O que falhou, em
+  `atualizacao-confere-regras-de-isolamento.test.ts`, exige um locale que mude a
+  ordem das listas de teste, e o ambiente usado não tinha nenhum. Ele só lê
+  arquivos idênticos aos do upstream.
+- As demais verificações ficam com o CI do PR. Não houve validação manual pela
+  tela, e nenhuma instalação foi atualizada.
+
 ## 0.2.0 — 2026-11-13
 
 ### Base importada

@@ -8,8 +8,8 @@
  * atendente; `lib/metrics/perdas.ts` agrupa os motivos de quem perdeu.
  *
  * Dependência declarada (corpo da issue): "o relógio de etapa que já existe" —
- * as passagens são reconstruídas das atividades `stage_changed` já gravadas
- * (`crm_lead_activities.payload.from_stage_id/to_stage_id`), sem tabela nova e
+ * as passagens são reconstruídas das atividades já gravadas (`TIPOS_DE_PASSAGEM`,
+ * `crm_lead_activities.payload.from_stage_id/to_stage_id`), sem tabela nova e
  * sem SQL em banco de produção. Este arquivo é só a conta; quem lê e quem
  * exibe estão na rota e no painel.
  *
@@ -36,18 +36,24 @@
  */
 
 import { SEM_MOEDA } from "@/lib/metrics/perdas";
+import { apenasComerciais, ehNaoComercial } from "@/lib/leads/elegibilidade-comercial";
 
 export interface Janela {
   from: string;
   to: string;
 }
 
-/** Uma linha de `crm_lead_activities` com `type = 'stage_changed'`. */
+/** Uma linha de `crm_lead_activities` de um dos `TIPOS_DE_PASSAGEM`. */
 export interface AtividadeDeEtapa {
   lead_id: string;
   de: string | null;
   para: string;
   quando: string;
+  /**
+   * O fecho veio de levar o negócio para outro funil. Diz de que etapa ele saiu
+   * (`de`), mas não conta como entrada na etapa de perda: ele não foi perdido.
+   */
+  idaParaOutroFunil?: boolean;
 }
 
 /** Negócio lido na janela (criado nela OU encerrado nela). */
@@ -61,6 +67,12 @@ export interface LeadDaJanela {
   currency: string | null;
   created_at: string;
   closed_at: string | null;
+  /**
+   * #4191 — quando a equipe classificou o negócio como NÃO comercial. `null`
+   * (ou ausente) é comercial, o estado de sempre; a leitura da rota passa a
+   * coluna, e `montarRelatorioDeFunil` corta os classificados da conta.
+   */
+  nao_comercial_em?: string | null;
 }
 
 export interface EtapaReferencia {
@@ -197,7 +209,7 @@ function percentil(ordenados: readonly number[], p: number): number | null {
 }
 
 /**
- * Conversão etapa a etapa, reconstruída das atividades `stage_changed`.
+ * Conversão etapa a etapa, reconstruída das passagens (`TIPOS_DE_PASSAGEM`).
  *
  * Para CADA negócio se monta a sequência de etapas que ele ocupou DENTRO da
  * janela: a etapa de criação (só se ele nasceu na janela) e depois a etapa de
@@ -252,11 +264,12 @@ export function calcularConversao(
 
     if (nasceuNaJanela && lead) {
       // Etapa de nascimento = `de` da primeira passagem (nada mudou antes
-      // dela), ou a etapa atual quando ele não se moveu.
-      const nascimento = transicoes[0]?.de ?? lead.stage_id;
+      // dela), ou a etapa atual quando ele não se moveu. Se a primeira não diz de
+      // onde ele saiu (a reabertura automática), a etapa atual não é o nascimento.
+      const nascimento = transicoes[0] ? transicoes[0].de : lead.stage_id;
       if (nascimento) sequencia.push(nascimento);
     }
-    for (const t of transicoes) sequencia.push(t.para);
+    for (const t of transicoes) if (!t.idaParaOutroFunil) sequencia.push(t.para);
 
     for (const etapa of new Set(sequencia)) conta(entradas, etapa, id);
     for (let i = 0; i + 1 < sequencia.length; i += 1) {
@@ -477,7 +490,25 @@ export function montarRelatorioDeFunil(entrada: {
   etapas: readonly EtapaReferencia[];
   funis?: readonly FunilReferencia[];
 }): RelatorioDeFunil {
-  const { janela, atividades, leads, etapas } = entrada;
+  const { janela, etapas } = entrada;
+  // #4191 — NEGÓCIO NÃO COMERCIAL FORA DA CONTA COMERCIAL.
+  //
+  // A classificação não muda `status`, então sem este corte o negócio seguiria
+  // contando como "aberto" na matriz de origem e como entrada de etapa (foi
+  // criado na janela) — e a conversão comercial passaria a ter no denominador
+  // um atendimento que a equipe disse não ser oportunidade. As ATIVIDADES dele
+  // saem junto, pelo id: uma passagem de etapa registrada antes da
+  // classificação não pode continuar medindo conversão depois dela.
+  //
+  // Limite declarado: a leitura da rota traz os negócios criados ou encerrados
+  // na janela; um negócio não comercial mais ANTIGO que só se moveu na janela
+  // não está em `leads`, e a passagem dele continua contando. Fechar isso pede
+  // ler a coluna por id de atividade — consulta nova, e a issue não pede.
+  const leads = apenasComerciais(entrada.leads);
+  const idsNaoComerciais = new Set(
+    entrada.leads.filter((l) => ehNaoComercial(l)).map((l) => l.id),
+  );
+  const atividades = entrada.atividades.filter((a) => !idsNaoComerciais.has(a.lead_id));
   const funis = entrada.funis ?? [];
   const conversao = calcularConversao(atividades, leads, etapas, janela);
   const nomes = new Map(funis.map((f) => [f.id, f.nome]));
@@ -487,7 +518,8 @@ export function montarRelatorioDeFunil(entrada: {
 
   return {
     janela,
-    base: "Negócios criados OU encerrados na janela; passagens de etapa registradas na janela.",
+    base:
+      "Negócios criados OU encerrados na janela; passagens de etapa registradas na janela. Negócios classificados como NÃO comerciais ficam fora da conta comercial (#4191).",
     conversao,
     dias_ate_fechar: calcularDiasAteFechar(leads, janela, funis),
     origem: { linhas: calcularOrigem(leads, janela), valor_por_moeda: true },

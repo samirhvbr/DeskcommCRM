@@ -24,6 +24,11 @@ import { beginServiceAtOrigin } from "@/lib/atendimento/origem";
 import { baloesDaCampanha, enviarEmBaloes, pausaEntreBaloes } from "./baloes";
 import { baseLegalValida, motivoParaExcluir, recusouMarketing } from "./elegibilidade";
 import { ehStatusDaCampanha, podeTransitar } from "./maquina-de-estados";
+import {
+  conteudoDeEnvioDaCampanha,
+  lerMidiaDaCampanha,
+  prepararMidiaDaCampanha,
+} from "./midia";
 import { prepararCampanha } from "./preparacao";
 import { nomeDoContato } from "@/lib/contacts/rotulo-do-contato";
 import { camposDoDestinatario } from "./consulta-de-audiencia";
@@ -35,7 +40,9 @@ import {
   textoDoModeloParaAConversa,
   variaveisDaCampanhaSchema,
 } from "./modelo";
+import { logger } from "@/lib/logger";
 import { conferirModeloDaCampanha } from "./modelo-da-conexao";
+import { gravarPool, lerPoolExtra } from "./pool-de-numeros";
 import type { ModeloPreparado } from "./preparacao";
 import { renderizar } from "./renderizador";
 import { encerrarTransmissao } from "./transmissao";
@@ -56,11 +63,16 @@ export interface CampanhaCarregada {
   content_version: number;
   scheduled_at: string | null;
   intervalo_segundos: number | null;
+  intervalo_max_segundos: number | null;
   janela_inicio_hora: number | null;
   janela_fim_hora: number | null;
   teto_diario: number | null;
   teto_horario: number | null;
   description: string | null;
+  /** Destino do card de resposta (migration 0378); o par pipeline/etapa é validado na edição. */
+  pipeline_id: string | null;
+  stage_id: string | null;
+  agent_id: string | null;
   /** Migration 0710: `template` = modelo aprovado pelo número oficial; 9334: `email`. */
   message_mode: ModoDaMensagem;
   /** Migration 9334 (#3441): assunto do e-mail; `null` nos demais modos. */
@@ -74,17 +86,37 @@ export interface CampanhaCarregada {
   provider_broadcast_id: string | null;
   /** Migration 0765: texto sai em balões, um por parágrafo. */
   split_messages: boolean;
+  /**
+   * #5310: a mídia da campanha por QR. Presente, a campanha pode ser preparada
+   * e enviada SEM texto — a imagem, o vídeo ou o PDF é o conteúdo.
+   */
+  midia_storage_path: string | null;
+  midia_media_mime: string | null;
+  midia_media_size_bytes: number | null;
 }
 
-export type Recusa = { ok: false; codigo: ApiErrorCode; mensagem: string; status: number };
+export type Recusa = {
+  ok: false;
+  codigo: ApiErrorCode;
+  mensagem: string;
+  status: number;
+  /**
+   * O que a ação JÁ gravou antes de falhar. Só o cancelamento parcial preenche:
+   * a campanha virou `cancelled` e a fila não fechou. A rota audita isto — o
+   * estado mudou, e a trilha não pode dizer que nada aconteceu.
+   */
+  gravado?: Record<string, unknown>;
+};
 export type Desfecho<T = unknown> = ({ ok: true } & T) | Recusa;
 
 const COLUNAS =
   "id, organization_id, name, status, channel_session_id, message_body, base_legal, lia_ref, " +
   "audience_filter, audience_version, content_version, scheduled_at, description, " +
-  "intervalo_segundos, janela_inicio_hora, janela_fim_hora, teto_diario, teto_horario, " +
+  "pipeline_id, stage_id, agent_id, " +
+  "intervalo_segundos, intervalo_max_segundos, janela_inicio_hora, janela_fim_hora, teto_diario, teto_horario, " +
   "message_mode, email_subject, provider_template_name, provider_template_language, " +
-  "provider_template_variables, velocidade, provider_broadcast_id, split_messages";
+  "provider_template_variables, velocidade, provider_broadcast_id, split_messages, " +
+  "midia_storage_path, midia_media_mime, midia_media_size_bytes";
 
 export async function carregarCampanha(
   admin: SupabaseClient,
@@ -146,11 +178,13 @@ function faltaParaEnviar(c: CampanhaCarregada): Recusa | null {
         status: 422,
       };
     }
-  } else if ((c.message_body ?? "").trim() === "") {
+  } else if ((c.message_body ?? "").trim() === "" && !c.midia_storage_path) {
+    // #5310: com mídia, o texto é opcional — a imagem/vídeo/PDF é o conteúdo, e
+    // exigir texto aqui barraria a campanha que a fatia existe para permitir.
     return {
       ok: false,
       codigo: "campanha_conteudo_invalido",
-      mensagem: "Escreva a mensagem antes de preparar a campanha.",
+      mensagem: "Escreva a mensagem ou anexe uma imagem, vídeo ou PDF antes de preparar a campanha.",
       status: 422,
     };
   }
@@ -428,7 +462,11 @@ export async function cancelarAcao(
   admin: SupabaseClient,
   c: CampanhaCarregada,
   agora: Date,
-): Promise<Desfecho<{ cancelados: number }>> {
+): Promise<Desfecho<{ cancelados: number; reconciliado?: true }>> {
+  // Repetir o cancelamento não desfaz nada: termina de fechar a fila que uma
+  // tentativa anterior deixou aberta (a campanha já estava gravada `cancelled`
+  // quando o fechamento dos destinatários falhou). Sem pendência, continua 409.
+  if (c.status === "cancelled") return reconciliarFila(admin, c, agora);
   const recusa = recusaDeTransicao(c.status, "cancelled");
   if (recusa) return recusa;
   const { data } = await admin
@@ -441,18 +479,64 @@ export async function cancelarAcao(
 
   // A campanha já está cancelada quando esta linha roda: a rodada não escolhe
   // mais esta campanha, então não há corrida com o worker por estes pendentes.
-  const { data: cancelados } = await admin
-    .from("campaign_recipients")
-    .update({ status: "cancelled", cancelled_at: agora.toISOString() })
-    .eq("campaign_id", c.id)
-    .in("status", ["pending", "queued"])
-    .select("id");
+  const fila = await fecharFila(admin, c.id, agora);
   // Por broadcast, a lista está com o provedor: cancelar lá o que ainda não
   // saiu, trazer o último retrato e fechar quem ficou `sending` (migration 0712).
   // Numa transmissão todo mundo está `sending` — sem somar estes, o operador
-  // via «0 cancelados» com o cancelamento feito.
+  // via «0 cancelados» com o cancelamento feito. Roda mesmo com a fila aberta:
+  // a repetição só fecha a fila, e o provedor não pode ficar mandando.
   const fechadosNaTransmissao = await encerrarTransmissao(admin, c, agora);
-  return { ok: true, cancelados: (cancelados ?? []).length + fechadosNaTransmissao };
+  if (!fila.ok) {
+    return filaNaoFechada({ cancelados: fechadosNaTransmissao, fila_fechada: false });
+  }
+  return { ok: true, cancelados: fila.fechados + fechadosNaTransmissao };
+}
+
+/** `pending`/`queued` da campanha → `cancelled`. Erro de banco não vira «0». */
+async function fecharFila(
+  admin: SupabaseClient,
+  campanhaId: string,
+  agora: Date,
+): Promise<{ ok: true; fechados: number } | { ok: false }> {
+  const { data, error } = await admin
+    .from("campaign_recipients")
+    .update({ status: "cancelled", cancelled_at: agora.toISOString() })
+    .eq("campaign_id", campanhaId)
+    .in("status", ["pending", "queued"])
+    .select("id");
+  if (error) {
+    logger.warn("[campanha] cancelada sem fechar a fila", { campanha: campanhaId, codigo: error.code ?? null });
+    return { ok: false };
+  }
+  return { ok: true, fechados: (data ?? []).length };
+}
+
+/**
+ * A campanha já está `cancelled`: só a fila que sobrou é fechada. Não mexe em
+ * `cancelled_at` da campanha (o histórico do cancelamento fica como foi), nem
+ * em quem está `sending` (pode estar na borda externa), nem no provedor — o
+ * broadcast foi encerrado na primeira tentativa.
+ */
+async function reconciliarFila(
+  admin: SupabaseClient,
+  c: CampanhaCarregada,
+  agora: Date,
+): Promise<Desfecho<{ cancelados: number; reconciliado: true }>> {
+  const fila = await fecharFila(admin, c.id, agora);
+  if (!fila.ok) return filaNaoFechada();
+  if (fila.fechados === 0) return recusaDeTransicao(c.status, "cancelled") ?? conflitoDeCorrida();
+  return { ok: true, cancelados: fila.fechados, reconciliado: true };
+}
+
+function filaNaoFechada(gravado?: Record<string, unknown>): Recusa {
+  return {
+    ok: false,
+    codigo: "internal_error",
+    mensagem:
+      "A campanha está cancelada, mas não foi possível fechar a fila de quem ainda não recebeu. Cancele de novo para concluir.",
+    status: 500,
+    ...(gravado ? { gravado } : {}),
+  };
 }
 
 export async function duplicarAcao(
@@ -473,10 +557,17 @@ export async function duplicarAcao(
       provider_template_name: c.provider_template_name,
       provider_template_language: c.provider_template_language,
       provider_template_variables: c.provider_template_variables ?? {},
+      midia_storage_path: c.midia_storage_path,
+      midia_media_mime: c.midia_media_mime,
+      midia_media_size_bytes: c.midia_media_size_bytes,
+      pipeline_id: c.pipeline_id,
+      stage_id: c.stage_id,
+      agent_id: c.agent_id,
       base_legal: c.base_legal,
       lia_ref: c.lia_ref,
       audience_filter: c.audience_filter,
       intervalo_segundos: c.intervalo_segundos,
+      intervalo_max_segundos: c.intervalo_max_segundos,
       janela_inicio_hora: c.janela_inicio_hora,
       janela_fim_hora: c.janela_fim_hora,
       teto_diario: c.teto_diario,
@@ -498,7 +589,30 @@ export async function duplicarAcao(
       status: 422,
     };
   }
-  return { ok: true, id: (data as { id: string }).id };
+  const novoId = (data as { id: string }).id;
+  if (c.channel_session_id !== null) {
+    // Mesmo critério da criação (`app/api/v1/campaigns/route.ts`): falha no
+    // pool extra não derruba a cópia (a campanha já existe com o principal),
+    // mas deixa rastro estruturado no log.
+    try {
+      const extras = await lerPoolExtra(admin, c.organization_id, c.id);
+      if (extras.length > 0) {
+        await gravarPool(admin, {
+          organizationId: c.organization_id,
+          campanhaId: novoId,
+          principal: c.channel_session_id,
+          extras,
+        });
+      }
+    } catch (erro) {
+      logger.warn("[campanha] cópia criada sem o pool extra de números", {
+        campanha_origem: c.id,
+        campanha_copia: novoId,
+        erro: erro instanceof Error ? erro.message : String(erro),
+      });
+    }
+  }
+  return { ok: true, id: novoId };
 }
 
 /**
@@ -613,7 +727,20 @@ export async function testarAcao(
         status: 422,
       };
     }
-    conteudo = { type: "text", body: render.texto };
+    const midiaDaCampanha = lerMidiaDaCampanha(c);
+    const midia = await prepararMidiaDaCampanha(admin, c.organization_id, midiaDaCampanha);
+    if (midia && !midia.ok) {
+      return {
+        ok: false,
+        codigo: "campanha_conteudo_invalido",
+        mensagem: midia.motivo,
+        status: 422,
+      };
+    }
+    conteudo = conteudoDeEnvioDaCampanha({
+      corpo: render.texto,
+      midia: midia && midia.ok ? { tipo: midia.tipo, mime: midia.mime, url: midia.url } : null,
+    });
   }
 
   const numeroDoTeste = c.channel_session_id;

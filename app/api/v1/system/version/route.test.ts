@@ -33,6 +33,15 @@ vi.mock("@/lib/supabase/server", () => ({
   }),
 }));
 vi.mock("@/lib/audit", () => ({ audit: vi.fn(async () => undefined) }));
+// A leitura do agendamento é controlada por caso; `agendamentoDaTela` (o recorte que a
+// tela recebe) roda de verdade.
+const agendamento = vi.hoisted(() => ({
+  ler: vi.fn(async (): Promise<unknown> => null),
+}));
+vi.mock("@/lib/system/agendamento", async (original) => ({
+  ...(await original<typeof import("@/lib/system/agendamento")>()),
+  lerAgendamentoAtivo: agendamento.ler,
+}));
 const resend = vi.hoisted(() => ({ configurada: false }));
 vi.mock("@/lib/email/resend", async (original) => ({
   ...(await original<Record<string, unknown>>()),
@@ -905,6 +914,22 @@ describe("GET /api/v1/system/version", () => {
     const body = await (await GET(get())).json();
     expect(body.data.run.status).toBe("unknown");
   });
+
+  it("run agendado pela janela de manutenção não vira unknown e devolve a hora (#4334)", async () => {
+    const agendado = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString();
+    runRow = {
+      id: "55555555-5555-4555-8555-555555555555",
+      status: "dispatched",
+      last_step: null,
+      dispatched_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      scheduled_for: agendado,
+    };
+    vi.mocked(loadAuthUser).mockResolvedValue(OWNER as never);
+    const { GET } = await import("../version/route");
+    const body = await (await GET(get())).json();
+    expect(body.data.run.status).toBe("dispatched");
+    expect(body.data.run.scheduled_for).toBe(agendado);
+  });
 });
 
 describe("POST /api/v1/system/update", () => {
@@ -1193,5 +1218,179 @@ describe("capacidade de força apresentada ao dono", () => {
     vi.mocked(loadAuthUser).mockResolvedValue(OWNER as never);
     const { GET } = await import("./route");
     expect((await (await GET(get())).json()).data.force_update_supported).toBe(false);
+  });
+});
+
+/**
+ * #4955 — A RELEASE QUE SAIU E O HOST AINDA NÃO PÔDE OFERECER.
+ *
+ * O batimento carrega DUAS verdades sobre a mesma pergunta: `latest_version`
+ * (o que o host ANUNCIA, e o que o botão instala) e
+ * `runtime_confirmation.published_release` (o que ele VIU publicado). Nos dois
+ * primeiros minutos de uma release — ou enquanto o run de publicação está pela
+ * metade — elas divergem de propósito: a etiqueta existe, a imagem ainda não.
+ *
+ * Medido na instalação 1.116.0: `published_release: v1.118.0` com
+ * `latest_version` vazio saía da rota como `update_available: false` +
+ * `official_latest_version: v1.118.0`, e a tela dizia "É a mais recente. Não há
+ * nada a fazer." logo abaixo de "Última release oficial: 1.118.0".
+ *
+ * A rota passa a nomear o preparo (`pending_release_version`) — e só quando a
+ * comparação foi feita de verdade. O CONTROLE importa tanto quanto o caso: sem
+ * ele, marcar tudo como "preparando" passaria, e a tela voltaria a mentir pelo
+ * outro lado.
+ */
+describe("#4955 — release publicada que ainda não pode ser oferecida", () => {
+  async function estado() {
+    vi.mocked(loadAuthUser).mockResolvedValue(OWNER as never);
+    const { GET } = await import("./route");
+    return (await (await GET(get())).json()).data;
+  }
+
+  it("⭐ published_release preenchido com latest_version vazio: o preparo tem nome", async () => {
+    versionRow.current_version = "old-checkout";
+    versionRow.latest_version = "";
+    versionRow.runtime_confirmation = {
+      ...confirmedRuntime("1.116.0"),
+      published_release: "v1.118.0",
+    };
+
+    const data = await estado();
+
+    expect(data.current_version).toBe("1.116.0");
+    expect(data.official_latest_version).toBe("v1.118.0");
+    expect(data.pending_release_version).toBe("v1.118.0");
+    // O botão continua fora: sem imagem, clicar pararia o sistema para instalar
+    // o que não existe. O que muda é a tela poder DIZER por que ele não está aí.
+    expect(data.update_available).toBe(false);
+  });
+
+  it("os dois formatos preenchidos: há atualização e NADA pendente", async () => {
+    versionRow.current_version = "old-checkout";
+    versionRow.latest_version = "v1.118.0";
+    versionRow.runtime_confirmation = {
+      ...confirmedRuntime("1.116.0"),
+      published_release: "v1.118.0",
+    };
+
+    const data = await estado();
+
+    expect(data.update_available).toBe(true);
+    expect(data.pending_release_version).toBeNull();
+  });
+
+  it("CONTROLE — published_release igual à versão em execução não vira 'preparando'", async () => {
+    versionRow.current_version = "old-checkout";
+    versionRow.latest_version = "";
+    versionRow.runtime_confirmation = {
+      ...confirmedRuntime("1.116.0"),
+      published_release: "v1.116.0",
+    };
+
+    const data = await estado();
+
+    expect(data.pending_release_version).toBeNull();
+    expect(data.update_available).toBe(false);
+  });
+
+  it("CONTROLE — host que não conseguiu comparar diz 'não sei', não 'está sendo preparada'", async () => {
+    versionRow.current_version = "old-checkout";
+    versionRow.latest_version = "";
+    versionRow.compare_failed = true;
+    versionRow.runtime_confirmation = {
+      ...confirmedRuntime("1.116.0"),
+      published_release: "v1.118.0",
+    };
+
+    const data = await estado();
+
+    expect(data.compare_failed).toBe(true);
+    expect(data.pending_release_version).toBeNull();
+  });
+
+  it("CONTROLE — batimento antigo, sem published_release: uma fonte só, sem contradição", async () => {
+    // Kit velho continua entendido: sem `published_release`, `official_latest_version`
+    // cai no MESMO `latest_version` que `update_available` usa — as duas frases da
+    // tela nunca podem divergir, porque são a mesma.
+    versionRow.current_version = "1.116.0";
+    versionRow.latest_version = "";
+    versionRow.runtime_confirmation = null;
+
+    const data = await estado();
+
+    expect(data.official_latest_version).toBe("");
+    expect(data.pending_release_version).toBeNull();
+    expect(data.update_available).toBe(false);
+  });
+});
+
+describe("GET /api/v1/system/version — o agendamento (`schedule`)", () => {
+  async function estado(usuario: typeof OWNER = OWNER) {
+    vi.mocked(loadAuthUser).mockResolvedValue(usuario as never);
+    const { GET } = await import("./route");
+    return (await (await GET(get())).json()).data;
+  }
+  const retrato = (parcial: Record<string, unknown> = {}) => ({
+    agendamento: {
+      id: "ag-1",
+      status: "scheduled",
+      scheduled_at: new Date(Date.now() + 3 * 3_600_000).toISOString(),
+      created_at: new Date().toISOString(),
+      to_version: "1.1.0",
+      deferred_reason: null,
+      run_id: null,
+      ...parcial,
+    },
+    run: null,
+  });
+
+  it("sem agendamento: `schedule` é null", async () => {
+    expect((await estado()).schedule).toBeNull();
+  });
+
+  it("o admin recebe o agendamento com versão travada, motivo do adiamento e os dois sinais", async () => {
+    agendamento.ler.mockResolvedValueOnce(retrato({ deferred_reason: "extension_preparing" }));
+    versionRow.latest_version = "1.2.0";
+    const { schedule } = await estado();
+    expect(schedule).toMatchObject({
+      id: "ag-1",
+      to_version: "1.1.0",
+      status: "scheduled",
+      deferred_reason: "extension_preparing",
+      overdue: false,
+      newer_version_available: true,
+    });
+    expect(Object.keys(schedule).sort()).toEqual([
+      "deferred_reason",
+      "id",
+      "newer_version_available",
+      "overdue",
+      "scheduled_at",
+      "status",
+      "to_version",
+    ]);
+  });
+
+  it("agendamento vencido além da tolerância sem despacho vem como `overdue`", async () => {
+    agendamento.ler.mockResolvedValueOnce(
+      retrato({ scheduled_at: new Date(Date.now() - 45 * 60_000).toISOString() }),
+    );
+    expect((await estado()).schedule.overdue).toBe(true);
+  });
+
+  it("quem não é admin NÃO recebe `schedule` (nem a leitura é feita)", async () => {
+    const data = await estado(MEMBRO as never);
+    expect(data).not.toHaveProperty("schedule");
+    expect(agendamento.ler).not.toHaveBeenCalled();
+  });
+
+  it("falha ao ler o agendamento não derruba a tela da atualização: `schedule` null", async () => {
+    agendamento.ler.mockRejectedValueOnce(
+      new Error('relation "system_update_schedules" does not exist'),
+    );
+    const data = await estado();
+    expect(data.schedule).toBeNull();
+    expect(data.is_owner).toBe(true);
+    expect(data.latest_version).toBe("1.1.0");
   });
 });

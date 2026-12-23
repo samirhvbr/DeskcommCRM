@@ -1,9 +1,12 @@
 "use client";
 
+import { NativeSelect } from "@/components/ui/native-select";
+import { Field, FieldRow } from "@/components/ui/field";
 import { useState, type ChangeEvent, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 
+import { CopiarLinkDeCadastroDePlano } from "@/components/cobranca/CopiarLinkDeCadastroDePlano";
 import { showApiError } from "@/components/feedback/ApiErrorToast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -11,8 +14,9 @@ import { Label } from "@/components/ui/label";
 import { useT } from "@/hooks/i18n/useT";
 import { apiClient } from "@/lib/api/client";
 import { cadastroExigeEscolhaDePlano } from "@/lib/cobranca/cadastro";
-import type { Intervalo } from "@/lib/cobranca/vocabulario";
+import { MOEDAS, type Intervalo, type Moeda } from "@/lib/cobranca/vocabulario";
 import { useIdioma } from "@/lib/i18n/IdiomaProvider";
+import { formatCents } from "@/lib/money";
 import { novoPlanoSchema } from "@/lib/schemas/cobranca-plano";
 
 /** Um plano de `cobranca_planos` como a tela o recebe (COLUNAS_DO_PLANO). */
@@ -20,6 +24,8 @@ export interface PlanoDaTela {
   id: string;
   nome: string;
   preco_cents: number;
+  /** A moeda do plano (migration 9332). Só se escolhe ao criar. */
+  moeda: Moeda;
   intervalo: Intervalo;
   trial_dias: number;
   max_assentos: number | null;
@@ -34,6 +40,7 @@ export interface PlanoDaTela {
 interface Campos {
   nome: string;
   preco: string;
+  moeda: Moeda;
   intervalo: Intervalo;
   trial_dias: string;
   max_assentos: string;
@@ -41,9 +48,9 @@ interface Campos {
   teto_ia: string;
 }
 
-const VAZIO: Campos = { nome: "", preco: "", intervalo: "mes", trial_dias: "14", max_assentos: "", max_canais: "", teto_ia: "" };
+const VAZIO: Campos = { nome: "", preco: "", moeda: "BRL", intervalo: "mes", trial_dias: "14", max_assentos: "", max_canais: "", teto_ia: "" };
 const AVISO_DE_CAMPOS =
-  "Confira os campos do plano: preço a partir de R$ 5,00, teste grátis de 0 a 90 dias e limites a partir de 1.";
+  "Confira os campos do plano: preço a partir de 5,00 na moeda do plano, teste grátis de 0 a 90 dias e limites a partir de 1.";
 
 const centavos = (v: string) => Math.round(Number(v.replace(",", ".")) * 100);
 const inteiroOuNulo = (v: string) => (v.trim() === "" ? null : Number(v));
@@ -66,6 +73,7 @@ function camposDe(p: PlanoDaTela): Campos {
   return {
     nome: p.nome,
     preco: decimal(p.preco_cents),
+    moeda: p.moeda,
     intervalo: p.intervalo,
     trial_dias: String(p.trial_dias),
     max_assentos: p.max_assentos === null ? "" : String(p.max_assentos),
@@ -86,9 +94,8 @@ export function PlanosDaInstalacao({ planos }: { planos: readonly PlanoDaTela[] 
   const [campos, setCampos] = useState<Campos>(VAZIO);
   const [editando, setEditando] = useState<string | null>(null);
   const [salvando, setSalvando] = useState(false);
-  const brl = new Intl.NumberFormat(idioma, { style: "currency", currency: "BRL" });
   const usd = new Intl.NumberFormat(idioma, { style: "currency", currency: "USD" });
-  const campo = (k: Exclude<keyof Campos, "intervalo">) => ({
+  const campo = (k: Exclude<keyof Campos, "intervalo" | "moeda">) => ({
     value: campos[k],
     onChange: (e: ChangeEvent<HTMLInputElement>) => setCampos({ ...campos, [k]: e.target.value }),
   });
@@ -103,8 +110,9 @@ export function PlanosDaInstalacao({ planos }: { planos: readonly PlanoDaTela[] 
     }
     setSalvando(true);
     try {
+      // A moeda vai só na criação: a edição não troca a moeda de um plano (migration 9332).
       if (editando) await apiClient.patch(`/api/v1/admin/cobranca/planos/${editando}`, corpo);
-      else await apiClient.post("/api/v1/admin/cobranca/planos", corpo);
+      else await apiClient.post("/api/v1/admin/cobranca/planos", { ...corpo, moeda: campos.moeda });
       toast.success(t("Plano salvo."));
       setCampos(VAZIO);
       setEditando(null);
@@ -133,22 +141,34 @@ export function PlanosDaInstalacao({ planos }: { planos: readonly PlanoDaTela[] 
           <Label htmlFor="plano-nome">{t("Nome do plano")}</Label>
           <Input id="plano-nome" maxLength={60} {...campo("nome")} />
         </div>
+        <FieldRow>
+          <Field label={t("Moeda")}>
+            <NativeSelect
+              id="plano-moeda"
+              value={campos.moeda}
+              disabled={editando !== null}
+              onChange={(e) => setCampos({ ...campos, moeda: e.target.value as Moeda })}
+            >
+              {MOEDAS.map((m) => (
+                <option key={m} value={m}>{m}</option>
+              ))}
+            </NativeSelect>
+          </Field>
+          <Field label={`${t("Preço")} (${campos.moeda})`}>
+            <Input id="plano-preco" inputMode="decimal" {...campo("preco")} />
+          </Field>
+        </FieldRow>
         <div className="grid grid-cols-2 gap-3">
           <div className="space-y-1">
-            <Label htmlFor="plano-preco">{t("Preço (R$)")}</Label>
-            <Input id="plano-preco" inputMode="decimal" {...campo("preco")} />
-          </div>
-          <div className="space-y-1">
             <Label htmlFor="plano-intervalo">{t("Intervalo de cobrança")}</Label>
-            <select
+            <NativeSelect
               id="plano-intervalo"
-              className="h-9 w-full rounded-md border bg-background px-2 text-sm"
               value={campos.intervalo}
               onChange={(e) => setCampos({ ...campos, intervalo: e.target.value as Intervalo })}
             >
               <option value="mes">{t("Mensal")}</option>
               <option value="ano">{t("Anual")}</option>
-            </select>
+            </NativeSelect>
           </div>
         </div>
         <div className="space-y-1">
@@ -158,16 +178,14 @@ export function PlanosDaInstalacao({ planos }: { planos: readonly PlanoDaTela[] 
             {t("0 = entrada paga: a empresa que entra neste plano fica suspensa até o primeiro pagamento.")}
           </p>
         </div>
-        <div className="grid grid-cols-2 gap-3">
-          <div className="space-y-1">
-            <Label htmlFor="plano-assentos">{t("Máximo de pessoas")}</Label>
+        <FieldRow>
+          <Field label={t("Máximo de pessoas")}>
             <Input id="plano-assentos" inputMode="numeric" {...campo("max_assentos")} />
-          </div>
-          <div className="space-y-1">
-            <Label htmlFor="plano-canais">{t("Máximo de números conectados")}</Label>
+          </Field>
+          <Field label={t("Máximo de números conectados")}>
             <Input id="plano-canais" inputMode="numeric" {...campo("max_canais")} />
-          </div>
-        </div>
+          </Field>
+        </FieldRow>
         <div className="space-y-1">
           <Label htmlFor="plano-ia">{t("Teto de uso de IA por mês (US$)")}</Label>
           <Input id="plano-ia" inputMode="decimal" {...campo("teto_ia")} />
@@ -214,7 +232,7 @@ export function PlanosDaInstalacao({ planos }: { planos: readonly PlanoDaTela[] 
                     {!p.oferecido_ao_cliente && <span className="ml-2 rounded-md bg-muted px-1.5 py-0.5 text-xs">{t("Só você atribui")}</span>}
                   </p>
                   <p className="text-muted-foreground">
-                    {brl.format(p.preco_cents / 100)} {p.intervalo === "mes" ? t("por mês") : t("por ano")} · {p.trial_dias} {t("dias de teste")}
+                    {formatCents(p.preco_cents, p.moeda)} {p.intervalo === "mes" ? t("por mês") : t("por ano")} · {p.trial_dias} {t("dias de teste")}
                   </p>
                   <p className="text-muted-foreground">
                     {t("Pessoas")}: {limite(p.max_assentos)} · {t("Números conectados")}: {limite(p.max_canais)} · {t("IA")}:{" "}
@@ -222,6 +240,10 @@ export function PlanosDaInstalacao({ planos }: { planos: readonly PlanoDaTela[] 
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
+                  {/* O cadastro só aceita plano oferecido e não arquivado
+                      (`lerPlanosDoCadastro`); o link de outro plano cai no
+                      aviso "O plano deste link não está disponível". */}
+                  {p.oferecido_ao_cliente && !p.arquivado_em && <CopiarLinkDeCadastroDePlano planoId={p.id} />}
                   <Button size="sm" variant="outline" onClick={() => { setEditando(p.id); setCampos(camposDe(p)); }}>
                     {t("Editar")}
                   </Button>

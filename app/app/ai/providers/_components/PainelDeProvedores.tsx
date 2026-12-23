@@ -30,6 +30,8 @@ import { toast } from "sonner";
 
 import { apiClient } from "@/lib/api/client";
 import { ApiError } from "@/lib/api/types";
+import { modeloAposentadoNoProvedor } from "@/lib/agent-engine/edge/llm/modelos-aposentados";
+import { opcoesDeProvedor } from "@/lib/ai/opcoes-de-provedor";
 import { showApiError } from "@/components/feedback/ApiErrorToast";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -43,9 +45,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { useT } from "@/hooks/i18n/useT";
 import { normalizarVoiceId, problemaNoVoiceId } from "@/lib/ai/voz/voice-id";
 
+import type { CustoDoAssistente } from "@/lib/assistente-gerencial/custo";
+import { ConsumoDoAssistente } from "./ConsumoDoAssistente";
+import { OndeOTextoEProcessado } from "../../_components/OndeOTextoEProcessado";
 import { CartaoDeMapas } from "./CartaoDeMapas";
 import { CartaoDoJev, jevNoPonto, useDadosDoJev, type DadosDoJev } from "./CartaoDoJev";
 
@@ -59,7 +65,7 @@ interface Ponto {
   fixo: {
     razao: string;
     /** Menu fechado de serviços — ver o cabeçalho de `fixo` em registro.ts. */
-    opcoes?: { provider: string; modelId: string; rotulo: string }[];
+    opcoes?: { provider: string; modelId: string; rotulo: string; modeloLivre?: boolean }[];
   } | null;
   mandadoPeloAgente: boolean;
   efetivo: {
@@ -67,6 +73,8 @@ interface Ponto {
     modelId: string | null;
     credentialId: string | null;
     baseUrl: string | null;
+    /** Idioma do ponto (#4713) — só o serviço compatível com OpenAI usa. */
+    languages?: string[] | null;
     origem: string;
     porQue: string;
   };
@@ -96,9 +104,16 @@ interface Provedor {
   ondePegarAChave: string;
   /** Aceita apontar para outro endpoint (é compatível com a API da OpenAI). */
   aceitaEndpointProprio: boolean;
+  /**
+   * Onde o texto é processado — vem do catálogo junto com a fonte (#4518). A
+   * rota devolve `PROVEDORES` inteiro, então o dado chega sem campo novo de API.
+   */
+  pais: string;
+  fonteDoPais: { url: string; consultadoEm: string } | null;
 }
 
 interface Dados {
+  custo_assistente?: CustoDoAssistente | null;
   papeis: Record<string, { rotulo: string; explicacao: string }>;
   pontos: Ponto[];
   provedores: Provedor[];
@@ -214,6 +229,8 @@ export function PainelDeProvedores() {
         </Card>
       )}
 
+      {dados.custo_assistente !== undefined && <ConsumoDoAssistente custo={dados.custo_assistente} />}
+
       <CartaoDoPadrao dados={dados} aoSalvar={carregar} />
       <CartaoDeVoz podeEditar={dados.podeEditar} />
 
@@ -263,6 +280,92 @@ export function PainelDeProvedores() {
   );
 }
 
+/**
+ * O catálogo ainda lista os Gemini que o Google aposentou: eles saem das opções
+ * novas, como no seletor do agente (#5100). O já salvo fica, porque o seletor só
+ * mostra um valor que esteja entre as opções, e quem o usa precisa vê-lo para trocar.
+ */
+function semAposentados(modelos: Modelo[], provider: string, salvo: string | null): Modelo[] {
+  if (provider !== "google") return modelos;
+  return modelos.filter((m) => !modeloAposentadoNoProvedor(m.model_id) || m.model_id === salvo);
+}
+
+/**
+ * "Este modelo enxerga imagens" — o interruptor do provedor PERSONALIZADO.
+ *
+ * O motor trata `custom` como roteador e não adivinha capacidade pelo nome do
+ * modelo (`capabilities.ts`); quem decide é a marca que o operador dá — e ela
+ * é POR ORGANIZAÇÃO (`settings.llm.vision_models`, #5523): o endpoint de um
+ * gateway próprio é de cada empresa, não do catálogo da instalação. Até aqui
+ * não havia onde gravar essa marca pela tela — só o ajuste à mão no banco.
+ * Sem ela, toda foto do cliente vira "[o cliente enviou uma mídia que não
+ * consegui interpretar]".
+ *
+ * O estado vem do GET (que passa `supports_vision` pela MESMA régua do motor
+ * e lista os modelos do gateway desta empresa): depois do POST a lista é
+ * revalidada, e o interruptor mostra o que ficou gravado — não o clique
+ * otimista.
+ */
+function ControleDeImagemDoModelo({
+  modelId,
+  dados,
+  aoSalvar,
+  testId,
+}: {
+  modelId: string;
+  dados: Dados;
+  aoSalvar: () => Promise<void>;
+  testId: string;
+}) {
+  const t = useT();
+  const [salvando, setSalvando] = useState(false);
+  const modelo = dados.modelos.find((m) => m.provider === "custom" && m.model_id === modelId);
+  const enxerga = modelo?.supports_vision === true;
+
+  async function alternar(valor: boolean) {
+    setSalvando(true);
+    try {
+      const res = await fetch("/api/v1/ai/providers", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provider: "custom", model_id: modelId, supports_vision: valor }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        toast.error(json?.error?.message ? t(json.error.message) : t("não consegui salvar"));
+        return;
+      }
+      toast.success(
+        valor ? t("Agora este modelo enxerga imagens.") : t("Este modelo não enxerga imagens."),
+      );
+      await aoSalvar();
+    } finally {
+      setSalvando(false);
+    }
+  }
+
+  return (
+    <div data-testid={testId}>
+      <div className="flex items-center gap-2">
+        <Switch
+          id={`${testId}-interruptor`}
+          checked={enxerga}
+          disabled={salvando || !dados.podeEditar}
+          onCheckedChange={(valor) => void alternar(valor)}
+        />
+        <Label htmlFor={`${testId}-interruptor`} className="text-xs">
+          {t("Este modelo enxerga imagens")}
+        </Label>
+      </div>
+      <p className="mt-1 text-xs text-muted-foreground">
+        {t(
+          "Marque só se o seu endpoint aceita imagens neste modelo. Desmarcado, fotos e comprovantes que o cliente enviar não são lidos.",
+        )}
+      </p>
+    </div>
+  );
+}
+
 /** O que o grupo usa hoje, sem obrigar a abrir ponto a ponto. */
 function CartaoDoPadrao({ dados, aoSalvar }: { dados: Dados; aoSalvar: () => Promise<void> }) {
   const t = useT();
@@ -271,8 +374,13 @@ function CartaoDoPadrao({ dados, aoSalvar }: { dados: Dados; aoSalvar: () => Pro
   const [salvando, setSalvando] = useState(false);
 
   const modelosDoProvedor = useMemo(
-    () => dados.modelos.filter((m) => m.provider === provider),
-    [dados.modelos, provider],
+    () =>
+      semAposentados(
+        dados.modelos.filter((m) => m.provider === provider),
+        provider,
+        dados.padrao.defaultModel,
+      ),
+    [dados.modelos, dados.padrao.defaultModel, provider],
   );
 
   // Quantos pontos herdam HOJE. É o número que explica por que esta caixa
@@ -288,6 +396,22 @@ function CartaoDoPadrao({ dados, aoSalvar }: { dados: Dados; aoSalvar: () => Pro
   );
 
   const mudou = provider !== dados.padrao.provider || modelId !== (dados.padrao.defaultModel ?? "");
+
+  // A linha de residência segue a ESCOLHA na tela, não o que está gravado: quem
+  // troca o provedor no seletor precisa ver para onde o texto passa a ir antes
+  // de salvar.
+  const provedorEscolhido = dados.provedores.find((p) => p.id === provider);
+  // #6324: o aviso de áudio sai da decisão da ESCADA (os `avisos` do ponto
+  // `transcricao_de_audio`, que o servidor já resolveu), não de uma régua de
+  // provedor: quem usa Anthropic no padrão mas tem chave OpenAI (ou o serviço
+  // de transcrição da instalação) transcreve e não pode ver aviso. A escada
+  // reflete o que está GRAVADO; por isso o aviso do cartão só aparece enquanto
+  // a escolha na tela é a mesma que foi salva — mudar o seletor esconde a
+  // prévia até salvar, quando a escada é recalculada.
+  const pontoDeTranscricao = dados.pontos.find((p) => p.id === "transcricao_de_audio");
+  const escolhaGravada =
+    provider === dados.padrao.provider && modelId === (dados.padrao.defaultModel ?? "");
+  const avisosDeAudio = escolhaGravada ? (pontoDeTranscricao?.avisos ?? []) : [];
 
   async function salvar() {
     setSalvando(true);
@@ -328,6 +452,10 @@ function CartaoDoPadrao({ dados, aoSalvar }: { dados: Dados; aoSalvar: () => Pro
           <Select
             value={provider}
             onValueChange={(v) => {
+              // Recolher o provedor que já está escolhido não pode limpar o
+              // modelo: a opção do valor gravado fora da lista é só exibição, e
+              // clicá-la dispara este mesmo evento com o valor de antes.
+              if (v === provider) return;
               setProvider(v);
               // Modelo de outro provedor não vale nada aqui: com catálogo
               // sincronizado a rota confere o par (provider, model_id) e
@@ -339,7 +467,11 @@ function CartaoDoPadrao({ dados, aoSalvar }: { dados: Dados; aoSalvar: () => Pro
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {dados.provedores.map((p) => (
+              {/* A lista é a do servidor MAIS o valor gravado (#5910): com a
+                  assinatura fora da lista — módulo `login_codex` desligado — a
+                  caixa abria em branco e ninguém via de qual provedor vinha o
+                  modelo salvo. Ver `lib/ai/opcoes-de-provedor.ts`. */}
+              {opcoesDeProvedor(dados.provedores, provider).map((p) => (
                 <SelectItem key={p.id} value={p.id}>
                   {t(p.rotulo)}
                 </SelectItem>
@@ -388,6 +520,11 @@ function CartaoDoPadrao({ dados, aoSalvar }: { dados: Dados; aoSalvar: () => Pro
               </SelectContent>
             </Select>
           )}
+          {provider === "google" && modeloAposentadoNoProvedor(modelId) ? (
+            <p role="alert" className="mt-1 text-sm text-destructive">
+              {t("Este modelo foi aposentado pelo provedor. Escolha outro modelo.")}
+            </p>
+          ) : null}
         </div>
 
         {dados.podeEditar && (
@@ -401,6 +538,30 @@ function CartaoDoPadrao({ dados, aoSalvar }: { dados: Dados; aoSalvar: () => Pro
           </Button>
         )}
       </div>
+
+      {provider === "custom" && modelId.trim() !== "" && (
+        <div className="mt-3">
+          <ControleDeImagemDoModelo
+            modelId={modelId}
+            dados={dados}
+            aoSalvar={aoSalvar}
+            testId="visao-padrao"
+          />
+        </div>
+      )}
+
+      {provedorEscolhido && <OndeOTextoEProcessado provedor={provedorEscolhido} className="mt-3" />}
+
+      {avisosDeAudio.map((a) => (
+        <p
+          key={a}
+          role="status"
+          className="mt-3 rounded-md bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-500"
+          data-testid="padrao-aviso-sem-audio"
+        >
+          {t(a)}
+        </p>
+      ))}
 
       {especialistas.length > 0 && (
         <p className="mt-3 text-xs text-muted-foreground" data-testid="padrao-especialistas">
@@ -569,79 +730,85 @@ function CartaoDeVoz({ podeEditar }: { podeEditar: boolean }) {
         </p>
       )}
 
-      <div className="flex flex-wrap items-end gap-3">
-        <div className="min-w-64 space-y-1.5">
-          <Label className="text-xs" htmlFor="voz-voice-id">
-            {t("Voice ID")}
-          </Label>
-          {catalogo.length > 0 && (
-            <Select
-              value={naLista ? voiceId : ""}
-              onValueChange={(id) => {
-                setVoiceId(id);
+      {/* Sem credencial validada a voz não é oferecida (#4260, item 2): não há
+          catálogo a listar nem prévia a sintetizar, e salvar um id aqui só
+          deixaria uma escolha que o turno não consegue usar. O caminho é o
+          link acima, que leva a cadastrar a chave. */}
+      {temCredencial && (
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="min-w-64 space-y-1.5">
+            <Label className="text-xs" htmlFor="voz-voice-id">
+              {t("Voice ID")}
+            </Label>
+            {catalogo.length > 0 && (
+              <Select
+                value={naLista ? voiceId : ""}
+                onValueChange={(id) => {
+                  setVoiceId(id);
+                  setErroDeFormato(null);
+                }}
+                disabled={!podeEditar}
+              >
+                <SelectTrigger data-testid="voz-escolher-da-lista" aria-label={t("Escolher da lista")}>
+                  <SelectValue placeholder={t("escolha da lista")} />
+                </SelectTrigger>
+                <SelectContent>
+                  {catalogo.map((voz) => (
+                    <SelectItem key={voz.id} value={voz.id}>
+                      {voz.nome === voz.id
+                        ? voz.id
+                        : `${voz.nome}${voz.idioma ? ` — ${voz.idioma}` : ""}`}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+            <Input
+              id="voz-voice-id"
+              value={voiceId}
+              onChange={(e) => {
+                setVoiceId(e.target.value);
                 setErroDeFormato(null);
               }}
+              placeholder="ex.: 21m00Tcm4TlvDq8ikWAM"
+              data-testid="voz-voice-id"
               disabled={!podeEditar}
-            >
-              <SelectTrigger data-testid="voz-escolher-da-lista" aria-label={t("Escolher da lista")}>
-                <SelectValue placeholder={t("escolha da lista")} />
-              </SelectTrigger>
-              <SelectContent>
-                {catalogo.map((voz) => (
-                  <SelectItem key={voz.id} value={voz.id}>
-                    {voz.nome === voz.id
-                      ? voz.id
-                      : `${voz.nome}${voz.idioma ? ` — ${voz.idioma}` : ""}`}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-          <Input
-            id="voz-voice-id"
-            value={voiceId}
-            onChange={(e) => {
-              setVoiceId(e.target.value);
-              setErroDeFormato(null);
-            }}
-            placeholder="ex.: 21m00Tcm4TlvDq8ikWAM"
-            data-testid="voz-voice-id"
-            disabled={!podeEditar}
-            aria-invalid={erroDeFormato !== null}
-          />
-          <p className="text-xs text-muted-foreground">
-            {t(
-              "Escolha da lista ou cole o ID de qualquer voz da sua conta, inclusive uma que não apareça aqui.",
-            )}
-          </p>
-          {erroDeFormato !== null && (
-            <p className="text-xs text-destructive" role="alert" data-testid="voz-erro-de-formato">
-              {erroDeFormato}
+              aria-invalid={erroDeFormato !== null}
+            />
+            <p className="text-xs text-muted-foreground">
+              {t(
+                "Escolha da lista ou cole o ID de qualquer voz da sua conta, inclusive uma que não apareça aqui.",
+              )}
             </p>
-          )}
-        </div>
+            {erroDeFormato !== null && (
+              <p className="text-xs text-destructive" role="alert" data-testid="voz-erro-de-formato">
+                {erroDeFormato}
+              </p>
+            )}
+          </div>
 
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={ouvindo || voiceId.trim() === ""}
-          onClick={() => void ouvirPrevia()}
-          data-testid="voz-ouvir-previa"
-        >
-          {ouvindo ? t("Gerando…") : t("Ouvir prévia")}
-        </Button>
-
-        {podeEditar && (
           <Button
             size="sm"
-            disabled={salvando || voiceId.trim() === ""}
-            onClick={() => void salvar()}
-            data-testid="voz-salvar"
+            variant="outline"
+            disabled={ouvindo || voiceId.trim() === ""}
+            onClick={() => void ouvirPrevia()}
+            data-testid="voz-ouvir-previa"
           >
-            {salvando ? t("Salvando…") : t("Salvar voz")}
+            {ouvindo ? t("Gerando…") : t("Ouvir prévia")}
           </Button>
-        )}
-      </div>
+
+          {podeEditar && (
+            <Button
+              size="sm"
+              disabled={salvando || voiceId.trim() === ""}
+              onClick={() => void salvar()}
+              data-testid="voz-salvar"
+            >
+              {salvando ? t("Salvando…") : t("Salvar voz")}
+            </Button>
+          )}
+        </div>
+      )}
 
       {erroDoProvedor !== null && (
         <p className="text-xs text-destructive" role="alert" data-testid="voz-erro-do-provedor">
@@ -700,22 +867,38 @@ function CartaoDoPonto({
   // opção, a padrão do ponto. Só o estado inicial; nada é gravado sem Salvar.
   const opcaoInicial = ponto.fixo?.opcoes?.length
     ? (ponto.fixo.opcoes.find(
-        (o) => o.provider === ponto.efetivo.provider && o.modelId === ponto.efetivo.modelId,
+        (o) =>
+          o.provider === ponto.efetivo.provider &&
+          // `modeloLivre` (#4713): a opção aceita qualquer modelo do provedor, e
+          // o `modelId` dela é só o valor inicial — casar pelo par exato faria
+          // a tela abrir em "Automático" para quem gravou `whisper-large-v3`.
+          (o.modeloLivre === true || o.modelId === ponto.efetivo.modelId),
       ) ?? ponto.fixo.opcoes[0])
     : undefined;
   const [provider, setProvider] = useState(opcaoInicial?.provider ?? ponto.efetivo.provider);
-  const [modelId, setModelId] = useState(opcaoInicial?.modelId ?? ponto.efetivo.modelId ?? "");
+  const [modelId, setModelId] = useState(
+    opcaoInicial?.modeloLivre === true && ponto.efetivo.provider === opcaoInicial.provider
+      ? (ponto.efetivo.modelId ?? opcaoInicial.modelId)
+      : (opcaoInicial?.modelId ?? ponto.efetivo.modelId ?? ""),
+  );
   const [credentialId, setCredentialId] = useState(ponto.efetivo.credentialId ?? "");
   const [baseUrl, setBaseUrl] = useState(ponto.efetivo.baseUrl ?? "");
+  // Idioma do ponto (#4713), como o operador digita: "pt" ou "es, pt". Vazio =
+  // o serviço detecta sozinho.
+  const [idiomas, setIdiomas] = useState((ponto.efetivo.languages ?? []).join(", "));
   const [salvando, setSalvando] = useState(false);
 
-  const modelosDoProvider = dados.modelos.filter((m) => m.provider === provider);
+  const modelosDoProvider = semAposentados(
+    dados.modelos.filter((m) => m.provider === provider),
+    provider,
+    ponto.efetivo.modelId,
+  );
   const credsDoProvider = dados.credenciais.filter((c) => c.provider === provider);
   // Endpoint próprio só faz sentido em provedor compatível com a API da OpenAI
   // — é a mesma condição que `lib/ai/pontos/provedores.ts` declara e que o
   // registry aplica junto da allowlist do egress.
-  const aceitaEndpointProprio =
-    dados.provedores.find((p) => p.id === provider)?.aceitaEndpointProprio === true;
+  const provedorDoPonto = dados.provedores.find((p) => p.id === provider);
+  const aceitaEndpointProprio = provedorDoPonto?.aceitaEndpointProprio === true;
 
   const editavel = dados.podeEditar && ponto.fixo === null && !ponto.mandadoPeloAgente;
 
@@ -727,6 +910,22 @@ function CartaoDoPonto({
   const opcoesFixas = ponto.fixo?.opcoes;
   const temMenuFixo = (opcoesFixas?.length ?? 0) > 0;
   const editavelComoMenu = dados.podeEditar && temMenuFixo;
+  // A opção escolhida AGORA na tela (não a gravada): é ela que decide se o
+  // cartão pede endereço, modelo e idioma (#4713).
+  const opcaoNaTela = opcoesFixas?.find(
+    (o) => o.provider === provider && (o.modeloLivre === true || o.modelId === modelId),
+  );
+  const modeloLivre = opcaoNaTela?.modeloLivre === true;
+  const idiomasDigitados = idiomas
+    .split(",")
+    .map((x) => x.trim().toLowerCase())
+    .filter((x) => /^[a-z]{2,3}$/.test(x));
+  // A escolha incompleta não sai daqui: a porta de escrita recusa (422) e a
+  // escada cairia para o degrau seguinte — o cartão evita os dois.
+  const faltouEndereco = modeloLivre && baseUrl.trim() === "";
+  // O serviço compatível de par fechado (os pontos de embedding) lê o endereço
+  // da credencial `custom`: sem chave escolhida, nada a cumpre.
+  const faltouChave = opcaoNaTela?.provider === "custom" && !modeloLivre && credentialId === "";
 
   async function salvar() {
     setSalvando(true);
@@ -745,6 +944,9 @@ function CartaoDoPonto({
           // local) só conseguia pela API. Configuração sem superfície é
           // capacidade que ninguém alcança.
           base_url: aceitaEndpointProprio && baseUrl.trim() !== "" ? baseUrl.trim() : null,
+          // Idioma do ponto (#4713). Só o serviço compatível com OpenAI o lê —
+          // nos outros degraus a coluna fica nula, e o corpo não a manda.
+          languages: modeloLivre ? idiomasDigitados : null,
         }),
       });
       const json = await res.json();
@@ -760,8 +962,7 @@ function CartaoDoPonto({
       else {
         // No ponto com menu, quem escolheu "Automático" lê "Automático", e não o
         // par técnico por trás da opção (openai/whisper-1 mesmo sem chave OpenAI).
-        const escolhida = opcoesFixas?.find((o) => o.provider === provider && o.modelId === modelId);
-        toast.success(`"${t(ponto.rotulo)}" ${t("agora usa")} ${escolhida ? t(escolhida.rotulo) : modelId}`);
+        toast.success(`"${t(ponto.rotulo)}" ${t("agora usa")} ${opcaoNaTela ? t(opcaoNaTela.rotulo) : modelId}`);
       }
       await aoSalvar();
     } finally {
@@ -849,12 +1050,32 @@ function CartaoDoPonto({
         </p>
       )}
 
+      {provedorDoPonto && (
+        <OndeOTextoEProcessado
+          provedor={provedorDoPonto}
+          // O que está na tela vence o gravado: com o campo preenchido (e o
+          // provedor aceitando), o destino é do operador — e a linha diz isso
+          // antes de o Salvar confirmar. Sem `aceitaEndpointProprio` a linha
+          // volta a falar do catálogo, para um `baseUrl` de provedor anterior
+          // não virar resposta do provedor novo.
+          enderecoProprio={
+            aceitaEndpointProprio
+              ? baseUrl.trim() || (provider === ponto.efetivo.provider ? ponto.efetivo.baseUrl : null)
+              : null
+          }
+          className="mt-2"
+        />
+      )}
+
       {editavelComoMenu && opcoesFixas && (
         <div className="mt-4 grid gap-3 sm:grid-cols-2">
           <div>
             <Label className="text-xs">{t("Serviço")}</Label>
             <Select
-              value={`${provider}|${modelId}`}
+              // A opção de modelo livre (#4713) tem um valor só no menu, com o
+              // modelo inicial dela; o modelo gravado ou digitado mora no campo
+              // "Modelo do serviço". Sem isto, o seletor ficava vazio.
+              value={opcaoNaTela ? `${opcaoNaTela.provider}|${opcaoNaTela.modelId}` : `${provider}|${modelId}`}
               onValueChange={(v) => {
                 const [p, m] = v.split("|");
                 setProvider(p ?? "");
@@ -868,7 +1089,7 @@ function CartaoDoPonto({
               <SelectContent>
                 {opcoesFixas.map((o) => (
                   <SelectItem key={`${o.provider}|${o.modelId}`} value={`${o.provider}|${o.modelId}`}>
-                    {o.rotulo}
+                    {t(o.rotulo)}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -891,15 +1112,72 @@ function CartaoDoPonto({
             </Select>
           </div>
 
+          {/* #4713 · O serviço compatível com OpenAI precisa de endereço,
+              modelo e (opcionalmente) idioma. O menu só oferece o PAR; aqui os
+              três campos que o degrau 0b lê do binding aparecem. */}
+          {modeloLivre && (
+            <>
+              <div className="sm:col-span-2">
+                <Label className="text-xs">{t("Endereço do serviço (base URL)")}</Label>
+                <Input
+                  value={baseUrl}
+                  onChange={(e) => setBaseUrl(e.target.value)}
+                  placeholder="https://seu-gateway.exemplo/v1"
+                  data-testid={`base-url-${ponto.id}`}
+                />
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {t(
+                    "O endereço que fala a API de transcrição da OpenAI — o gateway da sua empresa, um LiteLLM, um Whisper próprio. A chave sai da credencial escolhida acima.",
+                  )}
+                </p>
+              </div>
+
+              <div>
+                <Label className="text-xs">{t("Modelo do serviço")}</Label>
+                <Input
+                  value={modelId}
+                  onChange={(e) => setModelId(e.target.value)}
+                  placeholder="whisper-large-v3"
+                  data-testid={`modelo-servico-${ponto.id}`}
+                />
+              </div>
+
+              <div>
+                <Label className="text-xs">{t("Idioma do áudio (opcional)")}</Label>
+                <Input
+                  value={idiomas}
+                  onChange={(e) => setIdiomas(e.target.value)}
+                  placeholder="pt"
+                  data-testid={`idiomas-${ponto.id}`}
+                />
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {t(
+                    "Os idiomas que chegam nos áudios desta organização, como pt ou es, pt. Em branco, o serviço detecta sozinho — o idioma desta instalação não vale para cá.",
+                  )}
+                </p>
+              </div>
+            </>
+          )}
+
           <div className="sm:col-span-2">
             <Button
               size="sm"
-              disabled={salvando || !modelId}
+              disabled={salvando || !modelId || faltouEndereco || faltouChave}
               onClick={() => void salvar()}
               data-testid={`salvar-${ponto.id}`}
             >
               {salvando ? t("Salvando…") : t("Salvar")}
             </Button>
+            {faltouEndereco && (
+              <p className="mt-1 text-xs text-amber-700 dark:text-amber-500">
+                {t("Informe o endereço do serviço para salvar esta escolha.")}
+              </p>
+            )}
+            {faltouChave && (
+              <p className="mt-1 text-xs text-amber-700 dark:text-amber-500">
+                {t("Escolha a chave do serviço para salvar esta escolha. Ela é cadastrada em Credenciais, como provedor personalizado.")}
+              </p>
+            )}
           </div>
         </div>
       )}
@@ -911,6 +1189,7 @@ function CartaoDoPonto({
             <Select
               value={provider}
               onValueChange={(v) => {
+                if (v === provider) return;
                 setProvider(v);
                 setModelId("");
                 setCredentialId("");
@@ -920,9 +1199,11 @@ function CartaoDoPonto({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {dados.provedores.map((p) => (
+                {/* Mesma régua do padrão (#5910): ponto vinculado à assinatura
+                    com o módulo fora abria a caixa vazia. */}
+                {opcoesDeProvedor(dados.provedores, provider).map((p) => (
                   <SelectItem key={p.id} value={p.id}>
-                    {p.rotulo}
+                    {t(p.rotulo)}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -970,6 +1251,11 @@ function CartaoDoPonto({
                 </SelectContent>
               </Select>
             )}
+            {provider === "google" && modeloAposentadoNoProvedor(modelId) ? (
+              <p role="alert" className="mt-1 text-sm text-destructive">
+                {t("Este modelo foi aposentado pelo provedor. Escolha outro modelo.")}
+              </p>
+            ) : null}
           </div>
 
           <div>
@@ -1002,6 +1288,17 @@ function CartaoDoPonto({
                   "Deixe em branco para usar o endereço oficial do provedor. Use isto para apontar para um gateway compatível com a API da OpenAI. Um endereço na rede do servidor só funciona se quem administra a instalação o tiver liberado em Administração › Destinos internos — e, mesmo liberado, ele não vale para o endereço que esta empresa escolhe aqui.",
                 )}
               </p>
+            </div>
+          )}
+
+          {provider === "custom" && modelId.trim() !== "" && (
+            <div className="sm:col-span-3">
+              <ControleDeImagemDoModelo
+                modelId={modelId}
+                dados={dados}
+                aoSalvar={aoSalvar}
+                testId={`visao-${ponto.id}`}
+              />
             </div>
           )}
 

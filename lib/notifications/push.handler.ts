@@ -2,9 +2,10 @@ import type { EventHandler, EventRow, HandlerResult } from "@/lib/event-log/disp
 import { PAPEL_MINIMO_DA_CENTRAL } from "@/lib/ai/inbox-destino";
 import { marcaDaSaida } from "@/lib/branding/saida";
 import { canalDoEventoDesativado } from "@/lib/channels/desativado";
+import { isMediaPathInOrganization } from "@/lib/messaging/media/upload-validation";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { NOTIFY_KINDS } from "./kinds";
-import { corpoDoAvisoDeMensagem, montarPayloadDeInbound, truncar } from "./push_payload";
+import { corpoDoAvisoDeMensagem, marcaDaOrganizacaoNoPush, montarPayloadDeInbound, truncar } from "./push_payload";
 import {
   enviarPushAoUsuario,
   enviarPushAQuemVeAConversa,
@@ -95,7 +96,11 @@ async function handleInbound(row: EventRow): Promise<HandlerResult> {
     // trocá-lo por "Sem nome" pioraria o título sem ninguém pedir.
     const rotulo = rotuloDoContato(c);
     contactName = rotulo === SEM_NOME ? null : rotulo;
-    if (c?.avatar_storage_path && !c.is_anonymized) {
+    if (
+      c?.avatar_storage_path &&
+      !c.is_anonymized &&
+      isMediaPathInOrganization(c.avatar_storage_path, row.organization_id)
+    ) {
       const { data: signed } = await admin.storage
         .from("whatsapp-media")
         .createSignedUrl(c.avatar_storage_path, 300);
@@ -103,7 +108,11 @@ async function handleInbound(row: EventRow): Promise<HandlerResult> {
     }
   }
   const payload = montarPayloadDeInbound({
-    brand: marca.nome,
+    // A marca só entra no título quando é a da ORGANIZAÇÃO: é o que distingue
+    // dois pushs iguais de empresas diferentes no mesmo aparelho (#5886). Nome
+    // vindo da instalação ou do padrão do produto não distingue nada e por isso
+    // não vira prefixo.
+    brand: marcaDaOrganizacaoNoPush(marca),
     conversationId,
     preview: body,
     contactName,
@@ -180,6 +189,7 @@ async function handleGroupInbound(row: EventRow): Promise<HandlerResult> {
     corpoSemPrevia,
     tag: `${NOTIFY_KINDS.message_inbound.tagPrefix}:${conversationId}`,
     href: `/app/inbox?id=${conversationId}`,
+    tipo: "message",
   };
   const { sent } = await enviarPushAQuemVeAConversa(row.organization_id, conversationId, payload);
   return { consumer_key: WEB_PUSH_INBOUND_KEY, status: "ok", detail: `sent:${sent}` };
@@ -309,6 +319,7 @@ export const webPushInboundHandler: EventHandler = {
           body: truncar(preview),
           tag: `${NOTIFY_KINDS.mention.tagPrefix}:${conversationId}`,
           href: `/app/inbox/${conversationId}`,
+          tipo: "mention",
         },
         [toUserId],
       );
@@ -332,6 +343,7 @@ export const webPushInboundHandler: EventHandler = {
         corpoSemPrevia: truncar(lead.title),
         tag: `${NOTIFY_KINDS.lead_assigned.tagPrefix}:${leadId}`,
         href,
+        tipo: "lead_assigned",
       });
     }
     if (row.event_type === "lead.won") {
@@ -363,7 +375,7 @@ export const webPushInboundHandler: EventHandler = {
       );
       const daGestao = await enviarPushDaOrg(
         row.organization_id,
-        { title: titulo, body: corpo(diaDaGestao), corpoSemPrevia, tag, href },
+        { title: titulo, body: corpo(diaDaGestao), corpoSemPrevia, tag, href, tipo: "lead_won" },
         { papelMinimo: "manager", excetoUsuario: lead.ownerUserId ?? undefined },
       );
 
@@ -389,6 +401,7 @@ export const webPushInboundHandler: EventHandler = {
         corpoSemPrevia,
         tag,
         href,
+        tipo: "lead_won",
       });
       return {
         consumer_key: WEB_PUSH_INBOUND_KEY,
@@ -402,6 +415,7 @@ export const webPushInboundHandler: EventHandler = {
       corpoSemPrevia: truncar(lead.title),
       tag: `${NOTIFY_KINDS.lead_lost.tagPrefix}:${leadId}`,
       href,
+      tipo: "lead_lost",
     });
   },
 };

@@ -4,6 +4,15 @@ import { getAdapter } from "@/lib/channels";
 import { resolveMetaCreds } from "@/lib/channels/meta/credentials";
 import { createAdminClient } from "@/lib/supabase/admin";
 
+/** O download da mídia: DNS e conexão dublados, a saída cai no `fetch` do caso. */
+vi.mock("node:dns/promises", () => {
+  const lookup = async () => [{ address: "93.184.216.34", family: 4 }];
+  return { lookup, default: { lookup } };
+});
+vi.mock("@/lib/automation/outbound-fetch", () => ({
+  fetchNoEnderecoConferido: (url: string | URL, init: RequestInit) => fetch(String(url), init),
+}));
+
 /**
  * O adapter resolve a credencial POR SESSÃO (banco) com o env como fallback. Sem
  * mockar o admin client, o `fetch` stubado captura a query do Supabase em vez da
@@ -274,6 +283,95 @@ describe("adapter meta_cloud — envio", () => {
   });
 });
 
+describe("adapter meta_cloud — citação (#4880)", () => {
+  /**
+   * O defeito medido na issue: o handler grava a citação (`replyToExternalId` no
+   * envelope, `reply_to_message_id` na linha) e este adapter descartava o campo
+   * — a mensagem chegava solta no canal oficial. O `wamid` citado JÁ é o id
+   * externo do canal; o adapter não prefixa nem reformata.
+   */
+  it("com replyToExternalId o corpo leva context.message_id, irmão de type/to", async () => {
+    configurar();
+    const spy = stubFetch({ messages: [{ id: "wamid.NOVA" }] });
+    const r = await a().send({
+      organizationId: ORG,
+      sessionRef: NUMERO_DO_ENV,
+      to: "5531998966398",
+      kind: "text",
+      body: "o link está aqui",
+      replyToExternalId: "wamid.HBgMNTUzMTk5ODk2NjM5OBUCABIYFj",
+    });
+
+    expect(r).toEqual({ externalId: "wamid.NOVA" });
+    const corpo = JSON.parse(spy.mock.calls[0]![1].body as string) as {
+      messaging_product?: unknown;
+      to?: unknown;
+      type?: unknown;
+      context?: { message_id?: unknown };
+      text?: { body?: unknown };
+    };
+    // A citação não substitui nem reordena o que já ia no corpo.
+    expect(corpo).toMatchObject({
+      messaging_product: "whatsapp",
+      to: "5531998966398",
+      type: "text",
+      text: { body: "o link está aqui" },
+    });
+    // E vem INTEIRA: prefixo ou normalização aqui quebraria a citação na Meta.
+    expect(corpo.context).toEqual({ message_id: "wamid.HBgMNTUzMTk5ODk2NjM5OBUCABIYFj" });
+  });
+
+  it("a citação também vale para mídia — o contexto é do envelope, não do texto", async () => {
+    configurar();
+    const spy = stubFetch({ messages: [{ id: "wamid.M" }] });
+    await a().send({
+      organizationId: ORG,
+      sessionRef: NUMERO_DO_ENV,
+      to: "5531",
+      kind: "image",
+      media: { url: "https://x/a.jpg", mime: "image/jpeg" },
+      replyToExternalId: "wamid.CITADA",
+    });
+    const corpo = JSON.parse(spy.mock.calls[0]![1].body as string) as {
+      type?: unknown;
+      image?: unknown;
+      context?: unknown;
+    };
+    expect(corpo).toMatchObject({ type: "image", image: { link: "https://x/a.jpg" } });
+    expect(corpo.context).toEqual({ message_id: "wamid.CITADA" });
+  });
+
+  it("sem o campo, a chave context NÃO existe no corpo — nem vazia", async () => {
+    // `context: {}` não é "sem citação": é corpo inválido para a Graph. A
+    // ausência da CHAVE é o contrato, e `toHaveProperty` é o que distingue
+    // ausente de `undefined`/vazio.
+    configurar();
+    const spy = stubFetch({ messages: [{ id: "wamid.S" }] });
+    await a().send({ organizationId: ORG, sessionRef: NUMERO_DO_ENV, to: "5531", kind: "text", body: "oi" });
+
+    const corpo = JSON.parse(spy.mock.calls[0]![1].body as string) as Record<string, unknown>;
+    expect(corpo).not.toHaveProperty("context");
+    expect(Object.keys(corpo).sort()).toEqual(["messaging_product", "recipient_type", "text", "to", "type"]);
+  });
+
+  it("id em branco ou null é o mesmo que não citar — o envio sai, solto", async () => {
+    configurar();
+    for (const replyToExternalId of [null, "", "   "]) {
+      const spy = stubFetch({ messages: [{ id: "wamid.V" }] });
+      const r = await a().send({
+        organizationId: ORG,
+        sessionRef: NUMERO_DO_ENV,
+        to: "5531",
+        kind: "text",
+        body: "oi",
+        replyToExternalId,
+      });
+      expect(r).toEqual({ externalId: "wamid.V" });
+      expect(JSON.parse(spy.mock.calls[0]![1].body as string)).not.toHaveProperty("context");
+    }
+  });
+});
+
 describe("adapter meta_cloud — mídia recebida", () => {
   it("resolve o media_id na Graph e baixa os bytes com a credencial da sessão", async () => {
     configurar();
@@ -296,7 +394,7 @@ describe("adapter meta_cloud — mídia recebida", () => {
         status: 200,
         statusText: "OK",
         headers: new Headers({ "content-type": "audio/ogg" }),
-        arrayBuffer: async () => bytes.buffer,
+        body: new Response(bytes).body,
       });
     vi.stubGlobal("fetch", spy);
 
@@ -318,6 +416,42 @@ describe("adapter meta_cloud — mídia recebida", () => {
         "Bearer token-da-sessao",
       );
     }
+  });
+
+  /** Responde o lookup da Graph e, em seguida, as respostas do download. */
+  function baixarCom(...respostas: Response[]) {
+    configurar();
+    sessaoNoBanco.token = "token-da-sessao";
+    const spy = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
+    spy.mockResolvedValueOnce(Response.json({ id: "1", url: "https://lookaside.fbsbx.com/a" }));
+    for (const r of respostas) spy.mockResolvedValueOnce(r);
+    vi.stubGlobal("fetch", spy);
+    const pedido = a().fetchInboundMedia!({
+      organizationId: ORG,
+      sessionRef: "sessao-pn",
+      url: "meta-media:1",
+      hintMime: "image/jpeg",
+    });
+    return { spy, pedido };
+  }
+  const desvio = (location: string) => new Response(null, { status: 302, headers: { location } });
+
+  it("redirecionamento para fora dos hosts de mídia da Meta não é buscado", async () => {
+    const { spy, pedido } = baixarCom(desvio("https://interno.exemplo.test/x"), new Response("nunca"));
+    await expect(pedido).rejects.toThrow(/host de mídia inesperado/);
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it("redirecionamento entre hosts da Meta é seguido, e a chave fica na origem anunciada", async () => {
+    const { spy, pedido } = baixarCom(desvio("https://scontent.fbcdn.net/b"), new Response("foto"));
+    expect((await pedido).buffer.toString()).toBe("foto");
+    expect(new Headers(spy.mock.calls[1]![1]?.headers).get("authorization")).toBe("Bearer token-da-sessao");
+    expect(new Headers(spy.mock.calls[2]![1]?.headers).get("authorization")).toBeNull();
+  });
+
+  it("arquivo acima do teto de mídia é recusado", async () => {
+    const { pedido } = baixarCom(new Response("x", { headers: { "content-length": "52428801" } }));
+    await expect(pedido).rejects.toThrow(/media exceeds/);
   });
 });
 

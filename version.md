@@ -2,13 +2,13 @@
 
 ```json
 {
-  "forkVersion": "0.2.0",
-  "upstreamVersion": "1.109.0",
+  "forkVersion": "0.3.0",
+  "upstreamVersion": "1.174.1",
   "forkRepository": "samirhvbr/DeskcommCRM",
   "upstreamRepository": "melgarafael/DeskcommCRM",
-  "upstreamCommit": "f7c5bae00ae48badffc7c9149f39fa383fd0501a",
-  "upstreamReleaseCommit": "0cead2817e2e29e6239393ba68d16d5755d8a9d3",
-  "syncedAt": "2026-11-13"
+  "upstreamCommit": "07c7ae0f16eb2bfc0818394c2274dba63185d37c",
+  "upstreamReleaseCommit": "42d07dd0313f8ed0a8a8016c38f2a14212ba1808",
+  "syncedAt": "2026-12-23"
 }
 ```
 
@@ -18,7 +18,7 @@ por `node scripts/fork-version.mjs`.
 
 - **`upstreamVersion`** identifica a última release do Deskcomm na base importada.
 - **`upstreamCommit`** fixa o código importado da `main`, incluindo alterações
-  posteriores à release. Esta base está 59 commits depois da tag `v1.109.0`.
+  posteriores à release. Esta base está 65 commits depois da tag `v1.174.1`.
 - **`forkVersion`** identifica a entrega das nossas modificações sobre essa base.
   A atualização da base também é uma entrega do fork.
 - Arquivos locais ainda não commitados são trabalho em andamento e não integram

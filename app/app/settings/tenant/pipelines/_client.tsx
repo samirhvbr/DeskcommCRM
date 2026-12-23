@@ -1,9 +1,10 @@
 "use client";
 
+import { CheckboxField } from "@/components/ui/checkbox";
 import { useT } from "@/hooks/i18n/useT";
 import { useTaxasDasEtapas } from "@/hooks/pipelines/useWinRates";
 import Link from "next/link";
-import { useEffect, useState, useTransition } from "react";
+import { useCallback, useEffect, useState, useTransition } from "react";
 import { DragDropContext, Draggable, Droppable, type DropResult } from "@hello-pangea/dnd";
 import { toast } from "sonner";
 
@@ -40,12 +41,18 @@ import {
   diasParaReabrirPerdido,
 } from "@/lib/leads/janela-do-perdido";
 import { modoDeReabertura } from "@/lib/leads/reabertura";
-import { CATEGORIAS_DE_PERDA } from "@/lib/schemas/leads";
+import { devolverConversaNaRetomada } from "@/lib/leads/cliente-que-volta";
+import {
+  categoriasEditaveisDoFunil,
+  categoriasQueSobrevivemAoTexto,
+  rotulosDaCaixaDeMotivos,
+} from "@/lib/leads/motivos-de-perda-do-funil";
 import { rotuloDoTipo } from "@/lib/schemas/rotulos-do-campo";
 import { EditorDeAtalhos } from "./_atalhos-do-card";
 import { useMoedaDaOrgAtiva } from "@/hooks/auth/AuthProvider";
 import { MOEDA_PADRAO } from "@/lib/money";
 import {
+  aplicarIaPodeLer,
   camposDoFunilPatchSchema,
   customFieldSchema,
   MAX_CAMPOS_DO_NEGOCIO,
@@ -65,9 +72,11 @@ import {
 import { irAoDesafioDeMfa } from "@/lib/auth/ir-ao-desafio-de-mfa";
 import { CaretDown, CaretUp, DragHandle, Plus, Trash } from "@/lib/ui/icons";
 import { entradaDoInboxDeclarada } from "@/lib/leads/entrada-do-inbox";
+import { funisQueCasam } from "@/lib/pipelines/filtrar-funis";
 import { RolagemDeChegada, type Chegada } from "@/lib/ui/rolagem-de-chegada";
 import { AgentMappingSection, ancoraDoMapeamento } from "./_mapping";
 import { StagesSection, ancoraDasEtapas } from "./_stages";
+import { CategoriasDePerda } from "./_categorias-de-perda";
 
 export interface PipelineRow {
   id: string;
@@ -451,6 +460,35 @@ export function PipelinesClient({
   const [funilAberto, setFunilAberto] = useState<string | null>(() =>
     pipelines.length === 1 ? (pipelines[0]?.id ?? null) : null,
   );
+  const [busca, setBusca] = useState("");
+  // As etapas que a busca enxerga são as VIVAS (a arquivada não recebe card), e
+  // as da ÚLTIMA leitura do editor de cada funil: criar, renomear ou arquivar
+  // aqui relê o editor, e a busca não pode ficar com os nomes de quando a página
+  // abriu. Antes da primeira leitura, valem as que vieram do servidor — e uma
+  // leitura do editor guardada em cache de ANTES de a página abrir (o Kanban
+  // renomeia a etapa sem mexer nesse cache) não vence a do servidor, que é mais
+  // nova que ela.
+  const [abertaEm] = useState(() => Date.now());
+  const [etapasDoEditor, setEtapasDoEditor] = useState<Record<string, readonly string[]>>({});
+  const aoLerEtapas = useCallback((pipelineId: string, nomes: readonly string[], lidasEm: number) => {
+    // `<=`: a leitura do mesmo milissegundo em que a página abriu é do cache de
+    // antes dela, não uma leitura feita depois.
+    if (lidasEm <= abertaEm) return;
+    setEtapasDoEditor((antes) => {
+      const atual = antes[pipelineId];
+      if (atual && atual.length === nomes.length && atual.every((n, i) => n === nomes[i])) return antes;
+      return { ...antes, [pipelineId]: nomes };
+    });
+  }, [abertaEm]);
+  // `null` = sem busca. A régua é a de `filtrar-funis` (#4593).
+  const visiveis = funisQueCasam(
+    pipelines.map((p) => ({
+      ...p,
+      etapas:
+        etapasDoEditor[p.id] ?? (etapas[p.id] ?? []).filter((e) => !e.is_archived).map((e) => e.name),
+    })),
+    busca,
+  );
   const [chegada, setChegada] = useState<ChegadaAoFunil | null>(null);
   /**
    * A ÂNCORA ABRE O FUNIL QUE ELA APONTA.
@@ -496,6 +534,23 @@ export function PipelinesClient({
   }
   return (
     <div className="flex flex-col gap-4">
+      {/* A BUSCA SÓ APARECE COM MAIS DE UM FUNIL (#4593): com um só não há o
+          que procurar, e a tela fica como era antes — a mesma régua do funil
+          que nasce aberto. */}
+      {pipelines.length > 1 && (
+        <Input
+          placeholder={t("Buscar por nome ou etapa…")}
+          value={busca}
+          onChange={(e) => setBusca(e.target.value)}
+          className="w-full sm:w-64"
+          aria-label={t("Buscar funis")}
+        />
+      )}
+      {visiveis?.size === 0 && (
+        <Card className="p-8 text-center text-sm text-muted-foreground">
+          {t("Nenhum funil corresponde à busca.")}
+        </Card>
+      )}
       {pipelines.map((p) => (
         <CardDoFunil
           key={p.id}
@@ -510,6 +565,8 @@ export function PipelinesClient({
             setChegada(null);
             setFunilAberto((aberto) => (aberto === p.id ? null : p.id));
           }}
+          oculto={visiveis !== null && !visiveis.has(p.id)}
+          aoLerEtapas={aoLerEtapas}
         />
       ))}
       {chegada && <RolagemDoFunil {...chegada} aoTerminar={() => setChegada(null)} />}
@@ -561,6 +618,8 @@ function CardDoFunil({
   ehFunilPadrao,
   aberto,
   aoAlternar,
+  oculto = false,
+  aoLerEtapas,
 }: {
   pipeline: PipelineRow;
   etapas: EtapaDoFunil[];
@@ -570,15 +629,27 @@ function CardDoFunil({
   /** Recolhido ou aberto — o estado é da LISTA (`PipelinesClient`), um por vez. */
   aberto: boolean;
   aoAlternar: () => void;
+  /**
+   * Fora da busca da lista (#4593). O card SÓ SE ESCONDE, não desmonta: o
+   * editor guarda rascunho não salvo, e a busca não pode apagá-lo em silêncio.
+   */
+  oculto?: boolean;
+  /** Repassa à lista os nomes que o editor de etapas leu (a busca usa, #4593). */
+  aoLerEtapas?: (pipelineId: string, nomes: readonly string[], lidasEm: number) => void;
 }) {
   const t = useT();
+  const pipelineId = pipeline.id;
+  const aoLerEtapasDoFunil = useCallback(
+    (nomes: readonly string[], lidasEm: number) => aoLerEtapas?.(pipelineId, nomes, lidasEm),
+    [aoLerEtapas, pipelineId],
+  );
   const [editorAberto, setEditorAberto] = useState(false);
   // Monta na primeira vez que abre e fica montado: recolher só ESCONDE. Desmontar
   // apagaria em silêncio o que foi editado e ainda não salvo.
   const [editorMontado, setEditorMontado] = useState(false);
   const idDoCorpo = `corpo-do-funil-${pipeline.id}`;
   return (
-    <Card className="space-y-6 p-6">
+    <Card className="space-y-6 p-6" hidden={oculto} data-testid={`card-do-funil-${pipeline.id}`}>
       {/* ─── O FUNIL RECOLHIDO, E O NOME É O BOTÃO (#4083) ──────────────────
           O pedido da comunidade foi literal: com ~10 funis a tela vira um rolo
           e cada um deveria vir FECHADO, abrindo um por vez. O modelo citado é o
@@ -624,7 +695,11 @@ function CardDoFunil({
               depois se decide o que o assistente faz com ele. Invertido, a
               primeira coisa que o dono da clínica vê é um mapeamento sobre
               colunas de e-commerce que ele nem sabia que dava para trocar. */}
-          <StagesSection pipelineId={pipeline.id} ancoraMapeamento={ancoraDoMapeamento(pipeline.id)} />
+          <StagesSection
+            pipelineId={pipeline.id}
+            ancoraMapeamento={ancoraDoMapeamento(pipeline.id)}
+            aoLerEtapas={aoLerEtapasDoFunil}
+          />
           <div className="border-t border-border pt-6">
             <AgentMappingSection pipelineId={pipeline.id} ancoraEtapas={ancoraDasEtapas(pipeline.id)} />
           </div>
@@ -944,6 +1019,17 @@ function PipelineEditor({
   const [categorias, setCategorias] = useState<Record<string, string>>(() =>
     readCategorias(pipeline.settings),
   );
+  /**
+   * AS CATEGORIAS DO FUNIL (#4437) — a lista que esta tela edita.
+   *
+   * Nasce do que o funil declarou; se ele NUNCA declarou, nasce do catálogo
+   * efetivo (fábrica + categorias que os motivos já usam), que é o que faz o
+   * "Risco" gravado à mão no "Possível fraude" aparecer aqui — e o primeiro save
+   * o grava na lista, sem migration e sem tocar no motivo.
+   */
+  const [categoriasDoFunil, setCategoriasDoFunil] = useState<string[]>(() =>
+    categoriasEditaveisDoFunil(pipeline.settings),
+  );
   const [wonRequired, setWonRequired] = useState(
     (pipeline.settings as { won_reason_required?: unknown } | null)?.won_reason_required === true,
   );
@@ -955,6 +1041,10 @@ function PipelineEditor({
   );
   const [retomaComoNovo, setRetomaComoNovo] = useState(
     modoDeReabertura(pipeline.settings) === "novo_negocio",
+  );
+  // A16: ao retomar um negócio, a conversa calada volta ao automático. Desligada por padrão.
+  const [devolveNaRetomada, setDevolveNaRetomada] = useState(
+    devolverConversaNaRetomada(pipeline.settings),
   );
   /**
    * REABRIR O NEGÓCIO PERDIDO RECENTE (#4076) — opção POR FUNIL, desligada por
@@ -1089,10 +1179,26 @@ function PipelineEditor({
     // #1537: motivo com categoria vira `{ label, categoria }`; sem categoria
     // continua string pura — formato que todo funil já tem e que o trigger
     // aceita igual.
+    //
+    // #4437: o mapa é lido pelo rótulo ATUAL porque quem edita a caixa já
+    // carregou a categoria de um motivo renomeado para o nome novo
+    // (`categoriasQueSobrevivemAoTexto`, no onChange da caixa). Ler por texto
+    // sem essa passada era exatamente o defeito que a issue descreve: mudou o
+    // rótulo, a chave não bate, e a categoria se perde no save.
     const motivosComCategoria = reasons.map((rotulo) => {
       const categoria = categorias[rotulo];
       return categoria ? { label: rotulo, categoria } : rotulo;
     });
+
+    // #4437 — a lista de categorias só vai no patch quando MUDOU. Um funil que
+    // ninguém tocou aqui continua sem a chave, e sem a chave vale a fábrica mais
+    // o que os motivos usam; salvar o vocabulário não reescreve o vocabulário de
+    // ninguém à toa. Quem escondeu/escondeu-todas manda a lista (inclusive `[]`),
+    // que é o único jeito de a decisão sobreviver ao F5.
+    const categoriasIniciais = categoriasEditaveisDoFunil(pipeline.settings);
+    const categoriasMudaram =
+      categoriasIniciais.length !== categoriasDoFunil.length ||
+      categoriasIniciais.some((categoria, i) => categoria !== categoriasDoFunil[i]);
 
     const wonReasons = wonReasonsText
       .split(",")
@@ -1162,10 +1268,16 @@ function PipelineEditor({
       vocabulary: { lead, deal, won, lost },
       fields: ok,
       lost_reasons: motivosComCategoria,
+      ...(categoriasMudaram ? { lost_reason_categories: categoriasDoFunil } : {}),
       won_reasons: wonReasons,
       won_reason_required: wonRequired,
       comanda_no_ganho: comandaNoGanho,
       reabertura: retomaComoNovo ? "novo_negocio" : "mesmo_registro",
+      // A16: o bloco só vai quando há o que dizer (um funil que nunca ligou continua idêntico),
+      // mas quem JÁ tinha ligado e desmarca manda `false`, senão a escolha antiga seguiria valendo.
+      ...(devolveNaRetomada || devolverConversaNaRetomada(pipeline.settings)
+        ? { retomada: { devolver_conversa: devolveNaRetomada } }
+        : {}),
       // A ENTRADA DAS CONVERSAS DO INBOX (#3011) vai no MESMO patch, pela
       // MESMA porta de escrita do settings — a gravação no banco já existe
       // (`updatePipelineConfig`), e a tela só passa a mandar a chave.
@@ -1208,6 +1320,35 @@ function PipelineEditor({
     .split(",")
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
+
+  /**
+   * EDITAR A CAIXA CARREGA A CATEGORIA JUNTO (#4437).
+   *
+   * O mapa de categorias é indexado pelo TEXTO do motivo, porque é assim que o
+   * banco guarda o vínculo (`lost_reasons: [{ label, categoria }]`, e o trigger
+   * compara o rótulo por igualdade exata). Sem esta passada, renomear "Possível
+   * fraude" na caixa deixava a categoria "Risco" apontando para um rótulo que
+   * não existia mais, e o save devolvia o motivo sem categoria — o defeito que a
+   * issue relata. A régua do rename mora em `categoriasQueSobrevivemAoTexto`
+   * (função pura, testada): aqui só se liga a caixa a ela.
+   */
+  const aoEditarMotivosDePerda = (novo: string) => {
+    setCategorias((atual) =>
+      categoriasQueSobrevivemAoTexto(
+        rotulosDaCaixaDeMotivos(reasonsText),
+        rotulosDaCaixaDeMotivos(novo),
+        atual,
+      ),
+    );
+    setReasonsText(novo);
+  };
+
+  // Quantos motivos usam cada categoria — a consequência de esconder, à vista
+  // antes do clique (`_categorias-de-perda`). Lista pequena (teto de 50 motivos).
+  const usoDasCategorias: Record<string, number> = {};
+  for (const categoria of Object.values(categorias)) {
+    usoDasCategorias[categoria] = (usoDasCategorias[categoria] ?? 0) + 1;
+  }
 
   // ─── A ENTRADA DAS CONVERSAS DO INBOX (#3011) ──────────────────────────
   // Quem pode ser escolhido, o que está escolhido hoje, e o que fazer quando a
@@ -1254,20 +1395,50 @@ function PipelineEditor({
         </div>
       </div>
 
+      <CategoriasDePerda
+        categorias={categoriasDoFunil}
+        emUso={usoDasCategorias}
+        aoMudar={setCategoriasDoFunil}
+        aoRenomear={(de, para) =>
+          // Renomear a categoria carrega os motivos: sem isto o `categoria`
+          // gravado apontaria para um nome que não existe mais na lista, e o
+          // relatório agruparia num rótulo que ninguém consegue mais escolher.
+          setCategorias((atual) =>
+            Object.fromEntries(
+              Object.entries(atual).map(([motivo, categoria]) => [
+                motivo,
+                categoria === de ? para : categoria,
+              ]),
+            ),
+          )
+        }
+      />
+
       <div className="space-y-1">
         <Label className="text-xs">{t("Motivos de perda (separados por vírgula)")}</Label>
-        <Input value={reasonsText} onChange={(e) => setReasonsText(e.target.value)} />
+        <Input
+          aria-label={t("Motivos de perda")}
+          value={reasonsText}
+          onChange={(e) => aoEditarMotivosDePerda(e.target.value)}
+        />
         {/*
           #1537 — a categoria de CADA motivo, não um campo só: é ela que o
           relatório "Perdas" e o filtro do quadro agrupam. Só aparece para
           motivo já escrito na caixa de cima: a lista continua sendo texto e a
           ordem continua sendo a do texto; o que muda é que cada item ganhou
           um campo. `__sem__` porque o Select recusa value="".
+
+          #4437 — as opções são as categorias DESTE funil (`categoriasDoFunil`),
+          não a lista fixa do produto somada à categoria atual. A categoria
+          atual continua entrando à parte para o caso em que ela foi escondida:
+          o motivo que já a usa não pode abrir o menu com um valor que não está
+          entre as opções (o Select cairia em branco e o próximo save apagaria
+          o vínculo).
         */}
         {motivosDaCaixa.map((motivo) => {
           const opcoes = [
             ...new Set([
-              ...CATEGORIAS_DE_PERDA,
+              ...categoriasDoFunil,
               ...(categorias[motivo] ? [categorias[motivo]] : []),
             ]),
           ];
@@ -1285,7 +1456,10 @@ function PipelineEditor({
                   })
                 }
               >
-                <SelectTrigger className="h-8 w-56 text-xs">
+                <SelectTrigger
+                  className="h-8 w-56 text-xs"
+                  aria-label={`${t("Categoria do motivo")} ${motivo}`}
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -1310,28 +1484,40 @@ function PipelineEditor({
             "Sem motivos cadastrados o motivo de ganho é texto livre. Com a lista, só o que está nela é aceito.",
           )}
         </p>
-        <label className="flex items-center gap-2 text-xs">
-          <input
-            type="checkbox"
-            checked={wonRequired}
-            onChange={(e) => setWonRequired(e.target.checked)}
-          />
-          {t("Exigir motivo de ganho ao fechar como ganho")}
-        </label>
+        <CheckboxField
+          className="text-xs"
+          checked={wonRequired}
+          onChange={(e) => setWonRequired(e.target.checked)}
+          label={t("Exigir motivo de ganho ao fechar como ganho")}
+        />
+      </div>
+
+      <div className="space-y-1">
+        <CheckboxField
+          className="text-xs"
+          checked={retomaComoNovo}
+          onChange={(e) => setRetomaComoNovo(e.target.checked)}
+          label={t("Negócio encerrado que volta abre um negócio novo")}
+        />
+        <p className="text-xs text-muted-foreground">
+          {t(
+            "Desligado, arrastar um negócio perdido ou ganho para uma etapa aberta reabre o mesmo negócio. Ligado, o encerrado fica como está e o quadro oferece criar uma nova tentativa com o mesmo contato.",
+          )}
+        </p>
       </div>
 
       <div className="space-y-1">
         <label className="flex items-center gap-2 text-xs">
           <input
             type="checkbox"
-            checked={retomaComoNovo}
-            onChange={(e) => setRetomaComoNovo(e.target.checked)}
+            checked={devolveNaRetomada}
+            onChange={(e) => setDevolveNaRetomada(e.target.checked)}
           />
-          {t("Negócio encerrado que volta abre um negócio novo")}
+          {t("Cliente que volta: devolver a conversa à IA e passar ao agente da etapa")}
         </label>
         <p className="text-xs text-muted-foreground">
           {t(
-            "Desligado, arrastar um negócio perdido ou ganho para uma etapa aberta reabre o mesmo negócio. Ligado, o encerrado fica como está e o quadro oferece criar uma nova tentativa com o mesmo contato.",
+            "Ligado, quando um negócio é retomado (Retomar como novo negócio) e a conversa do contato está calada sem ninguém no comando, inclusive a que a IA passou para a equipe, ela volta ao automático e o agente da etapa assume. Contato marcado como sempre atendimento humano, ou que recusou o atendimento automatizado, nunca é devolvido. Desligado, a conversa segue como está até alguém devolver.",
           )}
         </p>
       </div>
@@ -1356,14 +1542,12 @@ function PipelineEditor({
           funil sobre "encerrado que volta", e as duas não podem valer juntas. */}
       {(pipeline.is_default === true || pipeline.is_client_pipeline === true) && (
         <div className="space-y-1">
-          <label className="flex items-center gap-2 text-xs">
-            <input
-              type="checkbox"
-              checked={reabrePerdido}
-              onChange={(e) => setReabrePerdido(e.target.checked)}
-            />
-            {t("Reabrir o negócio perdido quando o contato volta a escrever")}
-          </label>
+          <CheckboxField
+            className="text-xs"
+            checked={reabrePerdido}
+            onChange={(e) => setReabrePerdido(e.target.checked)}
+            label={t("Reabrir o negócio perdido quando o contato volta a escrever")}
+          />
           <label className="flex flex-wrap items-center gap-2 text-xs">
             {t("Reabrir o negócio perdido há menos de")}
             <Input
@@ -1513,14 +1697,12 @@ function PipelineEditor({
           está, e o consumidor também confere o módulo. */}
       {comandaDisponivel && (
         <div className="space-y-1">
-          <label className="flex items-center gap-2 text-xs">
-            <input
-              type="checkbox"
-              checked={comandaNoGanho}
-              onChange={(e) => setComandaNoGanho(e.target.checked)}
-            />
-            {t("Abrir comanda ao ganhar um negócio neste funil")}
-          </label>
+          <CheckboxField
+            className="text-xs"
+            checked={comandaNoGanho}
+            onChange={(e) => setComandaNoGanho(e.target.checked)}
+            label={t("Abrir comanda ao ganhar um negócio neste funil")}
+          />
           <p className="text-xs text-muted-foreground">
             {t(
               "Desligado, ganhar não mexe no financeiro: loja com checkout, infoproduto e imobiliária não vivem de conta a receber. Ligado, o arrasto para a etapa de ganho e o botão Ganhar abrem uma comanda com o valor e o contato do negócio.",
@@ -1836,6 +2018,99 @@ function PipelineEditor({
                 <p className="text-xs text-muted-foreground">
                   {t(
                     "Quando a conversa passa para uma pessoa, o valor que este campo tem no card aparece no resumo do cartão de passagem. Desligado por padrão.",
+                  )}
+                </p>
+              </div>
+            )}
+            {/* ── A IA PODE LER (issue #4669) ───────────────────────────────
+                A marca que autoriza o valor deste campo a chegar ao MODELO: o
+                bloco do negócio do follow-up escrito por IA e a leitura
+                `crm_get_lead` de um turno. Mesma disciplina de `multiple` e de
+                `mostrar_no_resumo_da_passagem`: desmarcar APAGA a chave, porque
+                a definição é jsonb e a AUSÊNCIA é o desmarcado (ver o comentário
+                de `ia_pode_ler` no schema). Só campo do NEGÓCIO: é o
+                `crm_leads.custom_fields` que os dois caminhos leem. */}
+            {escopoDoCampo(f) === "negocio" && (
+              <div className="space-y-1 lg:col-span-4">
+                <label className="flex items-center gap-1 text-xs">
+                  <input
+                    type="checkbox"
+                    aria-label={`${t("A IA pode ler este campo")} — ${f.label || i + 1}`}
+                    checked={f.ia_pode_ler === true}
+                    onChange={(ev) => {
+                      const next = [...fields];
+                      next[i] = aplicarIaPodeLer(f, ev.target.checked);
+                      setFields(next);
+                    }}
+                  />
+                  {t("A IA pode ler este campo")}
+                </label>
+                <p className="text-xs text-muted-foreground">
+                  {t(
+                    "Ligado, o valor deste campo pode chegar ao assistente de IA: no follow-up escrito por IA e na leitura que o agente faz do negócio. Desligado, o valor fica só no card. Desligado por padrão.",
+                  )}
+                </p>
+              </div>
+            )}
+            {/* ── A IA PREENCHE ESTE CAMPO (issue #5317) ─────────────────────
+                A OPÇÃO que a issue pede: por campo do NEGÓCIO, ao lado de
+                "A IA pode ler". Ligada, o campo entra no turno como ALVO — a
+                descrição da ferramenta declara a chave e o `system` recebe o
+                gatilho, MAS SÓ quando a versão publicada já traz
+                `crm_update_lead` (#5456, item 3): a caixa não acrescenta
+                ferramenta de escrita ao agente, e a tela avisa isso. Mesma
+                disciplina das irmãs: desmarcar APAGA as chaves (`ia_preenche`
+                e a orientação), porque ausência é o desmarcado; funil que
+                ninguém tocou continua idêntico ao de antes. Só campo do
+                NEGÓCIO (é o `crm_leads.custom_fields` que o agente grava) e
+                fora dos tipos que a régua do servidor recusa (`file`,
+                `currency`). */}
+            {escopoDoCampo(f) === "negocio" && f.type !== "file" && f.type !== "currency" && (
+              <div className="space-y-1 lg:col-span-4">
+                <label className="flex items-center gap-1 text-xs">
+                  <input
+                    type="checkbox"
+                    aria-label={`${t("A IA preenche este campo")} — ${f.label || i + 1}`}
+                    checked={f.ia_preenche === true}
+                    onChange={(ev) => {
+                      const next = [...fields];
+                      const {
+                        ia_preenche: _apagada,
+                        ia_preenche_quando: _orientacao,
+                        ...semOpcao
+                      } = f;
+                      next[i] = ev.target.checked
+                        ? { ...f, ia_preenche: true, ia_pode_ler: true }
+                        : (semOpcao as CustomFieldDef);
+                      setFields(next);
+                    }}
+                  />
+                  {t("A IA preenche este campo")}
+                </label>
+                {f.ia_preenche === true && (
+                  <input
+                    className="w-full rounded-md border px-2 py-1 text-xs"
+                    aria-label={`${t("Quando e como preencher")} — ${f.label || i + 1}`}
+                    placeholder={t("Ex.: quando o cliente disser o bairro da obra")}
+                    value={f.ia_preenche_quando ?? ""}
+                    onChange={(ev) => {
+                      const next = [...fields];
+                      const texto = ev.target.value;
+                      next[i] = texto.trim()
+                        ? { ...f, ia_preenche_quando: texto }
+                        : { ...f, ia_preenche_quando: undefined };
+                      setFields(next);
+                    }}
+                  />
+                )}
+                <p className="text-xs text-muted-foreground">
+                  {t(
+                    "Ligado, o assistente recebe a instrução de gravar neste campo o que o cliente contar na conversa. Ele vê a chave, o tipo, as opções e o valor atual — inclusive quando o campo está vazio — e é orientado a não sobrescrever o que uma pessoa da equipe escreveu; essa regra é instrução ao modelo, não uma trava no banco. Desligado por padrão.",
+                  )}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {t(
+                    "Só tem efeito quando a versão publicada do agente já traz a ferramenta crm_update_lead; esta opção não acrescenta ferramenta ao agente.",
                   )}
                 </p>
               </div>

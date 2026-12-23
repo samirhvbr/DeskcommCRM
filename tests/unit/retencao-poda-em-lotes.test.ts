@@ -21,6 +21,7 @@ import {
   RETENCAO_FILA_DIAS_PADRAO,
   RETENCAO_PASSAGEM_DIAS_PADRAO,
   RETENCAO_FILA_DIAS_PISO,
+  RETENCAO_IDENTIDADE_DO_CLIQUE_DIAS_PADRAO,
   RETENCAO_MIDIA_DIAS_PISO,
   RETENCAO_OBSERVACOES_DO_JEV_DIAS_PADRAO,
   RETENCAO_OBSERVACOES_DO_JEV_DIAS_PISO,
@@ -74,14 +75,33 @@ let rascunhosApagados: Array<{ id: string }> = [];
 vi.mock("@/lib/supabase/admin", () => ({
   createAdminClient: () => ({
     rpc: async () => respostaRpc,
+    // #5139: o dreno dos arquivos da abordagem lê o Storage depois de listar
+    // `organizations`; aqui a lista de organizações é VAZIA (este arquivo mede a
+    // poda), então o `list`/`remove` do bucket nunca é chamado.
+    storage: {
+      from: () => ({
+        list: async () => ({ data: [], error: null }),
+        remove: async () => ({ data: [], error: null }),
+      }),
+    },
     from: (tabela: string) => {
       tabelasLidas.push(tabela);
       const q: Record<string, unknown> = {
         eq: () => q,
         in: () => q,
         limit: () => q,
+        // #5139: `organizations`/`prospecting_campaigns` agora são lidas por
+        // `lerPaginado` (`.order().range()`) e respondem VAZIO — sem essas duas
+        // superfícies, o dreno viraria uma falha parcial inventada e derrubaria
+        // a rodada para 500 nos casos deste arquivo.
+        order: () => q,
+        range: () => q,
         then: (r: (v: unknown) => unknown) =>
-          Promise.resolve({ data: contatosAnonimizados, error: null }).then(r),
+          Promise.resolve(
+            tabela === "organizations" || tabela === "prospecting_campaigns"
+              ? { data: [], error: null, count: 0 }
+              : { data: contatosAnonimizados, error: null },
+          ).then(r),
       };
       // A superfície do DELETE da décima poda: `.delete().lt().select().order().limit()`.
       // O dublê recusa `limit` sem `order` antes, como o PostgREST 12.2 recusa
@@ -271,6 +291,17 @@ describe("podarHistorico — o laço de lotes", () => {
     expect(chamadas.filter((c) => c.nome === "fn_podar_fila_de_jobs")).toHaveLength(2);
   });
 
+  it("o conteúdo de evento processado anda em lotes de 10000, não de 1000 (9761)", async () => {
+    // Medido numa VPS (1 milhão de eventos, 120 dias, 605 MB): o lote de 10000
+    // pelo índice parcial custa ~0,2–0,3 s; o teto de 20 × 1000 por dia (20 mil)
+    // não alcança o backlog de uma instalação grande, 20 × 10000 alcança.
+    const { db, chamadas } = bancoQueDevolve({ fila: [0], auditoria: [0] });
+    await podarHistorico(db, {});
+    const doConteudo = chamadas.filter((c) => c.nome === "fn_esvaziar_conteudo_de_eventos_processados");
+    expect(doConteudo).toHaveLength(1);
+    expect(doConteudo[0]?.limite).toBe(10000);
+  });
+
   it("respeita o teto por invocação e DECLARA que sobrou trabalho", async () => {
     // Previsão feita ANTES: com todo lote cheio, são exatamente MAX_LOTES
     // chamadas e `fila_tem_resto` verdadeiro.
@@ -375,9 +406,11 @@ describe("podarHistorico — o laço de lotes", () => {
     };
     const r = await podarHistorico(db, {});
 
-    // 18 drenos: 16 pelo rpc (o 15º é o aviso de agendamento, 0753; o 16º é o
-    // traço do turno, 0778) + a mídia + a décima poda (o DELETE do admin).
-    expect(r.falhas).toHaveLength(18);
+    // 21 drenos: 19 pelo rpc (o 15º é o aviso de agendamento, 0753; o 16º é o
+    // traço do turno, 0778; o 17º as chaves de idempotência, 9506; o 18º a
+    // identidade do clique Meta, #5391; o 19º o conteúdo de evento processado,
+    // 9761) + a mídia + a décima poda (o DELETE do admin).
+    expect(r.falhas).toHaveLength(21);
     expect(r.falhas.some((f) => f.includes("conversation_drafts"))).toBe(true);
     expect(r.falhas.some((f) => f.includes("fn_enfileirar_midia_vencida"))).toBe(true);
     expect(r.jobs_apagados).toBe(0);
@@ -431,8 +464,8 @@ describe("podarHistorico — o laço de lotes", () => {
     };
     const r = await podarHistorico(db, {});
 
-    // Só os 16 drenos do rpc falham nesta rodada (mídia e rascunhos vão bem).
-    expect(r.falhas).toHaveLength(16);
+    // Só os 19 drenos do rpc falham nesta rodada (mídia e rascunhos vão bem).
+    expect(r.falhas).toHaveLength(19);
     for (const f of r.falhas) expect(f.length).toBeLessThanOrEqual(300);
   });
 });
@@ -556,6 +589,10 @@ describe("houveEfeito — as duas direções", () => {
     espelho_apagado: 0,
     // Quarta poda (migration 0190): os nonces de OAuth do Google já queimados.
     nonces_apagados: 0,
+    // As chaves de idempotência vencidas (migration 9506, #1613).
+    chaves_de_idempotencia_apagadas: 0,
+    lotes_chaves_de_idempotencia: 0,
+    chaves_de_idempotencia_tem_resto: false,
     lotes_espelho: 0,
     espelho_tem_resto: false,
     retencao_fila_dias: RETENCAO_FILA_DIAS_PADRAO,
@@ -628,6 +665,24 @@ describe("houveEfeito — as duas direções", () => {
     lotes_tracos: 0,
     tracos_tem_resto: false,
     retencao_traco_dias: 400,
+    // Identidade do clique Meta (#5391, fatia 4b): IP, navegador e fbc/fbp de query_raw após 90 dias.
+    identidade_do_clique_redigida: 0,
+    lotes_identidade_do_clique: 0,
+    identidade_do_clique_tem_resto: false,
+    retencao_identidade_do_clique_dias: RETENCAO_IDENTIDADE_DO_CLIQUE_DIAS_PADRAO,
+    // Conteúdo de evento processado (9761): a linha fica, o conteúdo sai aos 14 dias.
+    conteudo_de_eventos_esvaziado: 0,
+    lotes_conteudo_de_eventos: 0,
+    conteudo_de_eventos_tem_resto: false,
+    retencao_conteudo_de_eventos_dias: 14,
+    // Décima oitava etapa (issue #5139): o arquivo órfão da primeira abordagem,
+    // removido do Storage. Não é poda de banco — mas é mutação e precisa de
+    // trilha como qualquer DELETE (por isso entra em `houveEfeito`).
+    arquivos_orfaos_da_abordagem_removidos: 0,
+    arquivos_orfaos_da_abordagem_bytes: 0,
+    arquivos_orfaos_da_abordagem_trilha: [] as Array<{ caminho: string; bytes: number | null }>,
+    // #5331: quantos caminhos não couberam na trilha (aqui, nenhum).
+    arquivos_orfaos_da_abordagem_caminhos_omitidos: 0,
     avisos: [] as string[],
     falhas: [] as string[],
   };
@@ -712,6 +767,21 @@ describe("houveEfeito — as duas direções", () => {
     // parar de auditar —, e um efeito novo que não entra em `houveEfeito` é
     // exatamente o silêncio que ela proíbe.
     expect(houveEfeito({ ...base, espelho_apagado: 1 })).toBe(true);
+  });
+
+  it("...e removeu arquivo órfão da abordagem → TAMBÉM audita (#5139)", () => {
+    // A etapa nova não é poda de banco: apaga OBJETO do Storage. Sem esta linha
+    // em `houveEfeito`, um dia em que só ela agiu seria indistinguível de "nada
+    // a fazer" — e a remoção de um arquivo não deixaria rastro nenhum.
+    expect(houveEfeito({ ...base, arquivos_orfaos_da_abordagem_removidos: 1 })).toBe(true);
+  });
+
+  it("...e redigiu identidade do clique Meta → TAMBÉM audita (#5391)", () => {
+    expect(houveEfeito({ ...base, identidade_do_clique_redigida: 1 })).toBe(true);
+  });
+
+  it("...e esvaziou conteúdo de evento processado → TAMBÉM audita (9761)", () => {
+    expect(houveEfeito({ ...base, conteudo_de_eventos_esvaziado: 1 })).toBe(true);
   });
 });
 

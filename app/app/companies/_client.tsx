@@ -1,11 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { Buildings, MagnifyingGlass, Plus } from "@/lib/ui/icons";
+import { useRouter } from "next/navigation";
+import { Buildings, CheckCircle, MagnifyingGlass, Plus } from "@/lib/ui/icons";
+import { FormPessoaComContato } from "@/components/crm-b2b/FormPessoaComContato";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
+import { Paginacao } from "@/components/ui/paginacao";
 import {
   Table,
   TableBody,
@@ -17,6 +20,7 @@ import {
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -38,8 +42,16 @@ interface CompanyRow {
 
 export function CompaniesListClient() {
   const t = useT();
+  const router = useRouter();
   const [rows, setRows] = useState<CompanyRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [pagina, setPagina] = useState(1);
+  const [tamanho, setTamanho] = useState(20);
+  const [total, setTotal] = useState(0);
+  const [ordem, setOrdem] = useState<"updated_at" | "legal_name">("updated_at");
+  const [direcao, setDirecao] = useState<"asc" | "desc">("desc");
+  const [erroLista, setErroLista] = useState(false);
+  const sequencia = useRef(0);
   const [search, setSearch] = useState("");
   const [searchInput, setSearchInput] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
@@ -56,27 +68,65 @@ export function CompaniesListClient() {
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
   const [saving, setSaving] = useState(false);
+  // 2º passo do cadastro: a empresa já existe e o diálogo pede a primeira pessoa.
+  const [criada, setCriada] = useState<{ id: string; nome: string } | null>(null);
+  const [salvandoPessoa, setSalvandoPessoa] = useState(false);
   const [consulting, setConsulting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** Aviso que NÃO é erro: consulta ok, mas algo o usuário precisa ver. */
   const [aviso, setAviso] = useState<string | null>(null);
 
   useEffect(() => {
-    const timer = setTimeout(() => setSearch(searchInput), 250);
+    if (searchInput === search) return;
+    const timer = setTimeout(() => {
+      setPagina(1);
+      setSearch(searchInput);
+    }, 250);
     return () => clearTimeout(timer);
-  }, [searchInput]);
+  }, [searchInput, search]);
 
   const load = useCallback(async () => {
+    const id = ++sequencia.current;
+    await Promise.resolve();
+    if (id !== sequencia.current) return;
     setLoading(true);
-    const qs = search ? `?search=${encodeURIComponent(search)}` : "";
-    const res = await fetch(`/api/v1/companies${qs}`);
-    const json = await res.json();
-    setRows(Array.isArray(json.data) ? json.data : []);
-    setLoading(false);
-  }, [search]);
+    setErroLista(false);
+    const qs = new URLSearchParams({
+      page: String(pagina),
+      limit: String(tamanho),
+      order_by: ordem,
+      order_dir: direcao,
+    });
+    if (search) qs.set("search", search);
+    try {
+      const res = await fetch(`/api/v1/companies?${qs.toString()}`);
+      if (!res.ok) throw new Error("Falha na lista");
+      const json = await res.json();
+      if (id !== sequencia.current) return;
+      const n = Number(json.meta?.total ?? 0);
+      const ultima = Math.max(1, Math.ceil(n / tamanho));
+      if (pagina > ultima) {
+        setPagina(ultima);
+        return;
+      }
+      setTotal(n);
+      setRows(Array.isArray(json.data) ? json.data : []);
+    } catch {
+      if (id === sequencia.current) setErroLista(true);
+    } finally {
+      if (id === sequencia.current) setLoading(false);
+    }
+  }, [search, pagina, tamanho, ordem, direcao]);
+
+  function ordenar(coluna: "updated_at" | "legal_name") {
+    setDirecao(ordem === coluna && direcao === "asc" ? "desc" : "asc");
+    setOrdem(coluna);
+    setPagina(1);
+  }
 
   useEffect(() => {
-    void load();
+    void Promise.resolve().then(load);
+    return () => { sequencia.current += 1; };
   }, [load]);
 
   /**
@@ -149,7 +199,7 @@ export function CompaniesListClient() {
       setError(json.error?.message ?? t("Não foi possível criar."));
       return;
     }
-    setCreateOpen(false);
+    const nome = tradeName || legalName || cnpj;
     setLegalName("");
     setTradeName("");
     setCnpj("");
@@ -163,7 +213,26 @@ export function CompaniesListClient() {
     setEmail("");
     setPhone("");
     setAviso(null);
+    // Cadastro seguido: o diálogo NÃO fecha. Vira o 2º passo ("quem fala por ela?")
+    // e só depois leva à página da empresa. Os campos do 1º passo foram limpos
+    // acima: sem CNPJ não há trava de duplicata, e voltar a um formulário cheio
+    // convidaria a criar a mesma empresa duas vezes.
+    const novoId = (json?.data as { id?: string } | undefined)?.id;
+    if (novoId) {
+      setCriada({ id: novoId, nome });
+      return;
+    }
+    setCreateOpen(false);
     void load();
+  }
+
+  /** Toda saída do 2º passo (Salvar, Pular, Esc, X) termina na página da empresa. */
+  function irParaEmpresa() {
+    const id = criada?.id;
+    setCreateOpen(false);
+    setCriada(null);
+    if (id) router.push(`/app/companies/${id}`);
+    else void load();
   }
 
   return (
@@ -197,11 +266,28 @@ export function CompaniesListClient() {
           <TableHeader>
             <TableRow>
               <TableHead>{t("Nome fantasia")}</TableHead>
-              <TableHead>{t("Razão social")}</TableHead>
+              <TableHead
+                aria-sort={
+                  ordem === "legal_name" ? (direcao === "asc" ? "ascending" : "descending") : "none"
+                }
+              >
+                <button type="button" onClick={() => ordenar("legal_name")}>
+                  {t("Razão social")}{" "}
+                  {ordem === "legal_name" ? (direcao === "asc" ? "↑" : "↓") : "↕"}
+                </button>
+              </TableHead>
               <TableHead>CNPJ</TableHead>
               <TableHead>{t("Cidade/UF")}</TableHead>
               <TableHead>{t("Situação")}</TableHead>
-              <TableHead>{t("Atualizado")}</TableHead>
+              <TableHead
+                aria-sort={
+                  ordem === "updated_at" ? (direcao === "asc" ? "ascending" : "descending") : "none"
+                }
+              >
+                <button type="button" onClick={() => ordenar("updated_at")}>
+                  {t("Atualizado")} {ordem === "updated_at" ? (direcao === "asc" ? "↑" : "↓") : "↕"}
+                </button>
+              </TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -209,6 +295,15 @@ export function CompaniesListClient() {
               <TableRow>
                 <TableCell colSpan={6} className="text-muted-foreground">
                   {t("Carregando…")}
+                </TableCell>
+              </TableRow>
+            ) : erroLista ? (
+              <TableRow>
+                <TableCell colSpan={6}>
+                  <span role="alert">{t("Não foi possível carregar as empresas.")}</span>{" "}
+                  <Button variant="outline" size="sm" onClick={() => void load()}>
+                    {t("Tentar novamente")}
+                  </Button>
                 </TableCell>
               </TableRow>
             ) : rows.length === 0 ? (
@@ -241,10 +336,28 @@ export function CompaniesListClient() {
           </TableBody>
         </Table>
       </Card>
+      {!erroLista && (total > 0 || loading) && (
+        <Paginacao
+          pagina={pagina}
+          totalDePaginas={Math.max(1, Math.ceil(total / tamanho))}
+          total={total}
+          tamanho={tamanho}
+          onPagina={setPagina}
+          onTamanho={(n) => {
+            setTamanho(n);
+            setPagina(1);
+          }}
+          carregando={loading}
+        />
+      )}
 
       <Dialog
         open={createOpen}
         onOpenChange={(aberto) => {
+          if (!aberto && criada) {
+            if (!salvandoPessoa) irParaEmpresa();
+            return;
+          }
           setCreateOpen(aberto);
           if (aberto) {
             setError(null);
@@ -252,7 +365,33 @@ export function CompaniesListClient() {
           }
         }}
       >
-        <DialogContent>
+        <DialogContent
+          onInteractOutside={(e) => criada && e.preventDefault()}
+          onEscapeKeyDown={(e) => salvandoPessoa && e.preventDefault()}
+        >
+          {criada ? (
+            <>
+              <DialogHeader>
+                <DialogTitle>{t("Empresa criada — quem fala por ela?")}</DialogTitle>
+                <DialogDescription className="flex items-center gap-2">
+                  <CheckCircle className="size-4 shrink-0 text-emerald-600" aria-hidden="true" />
+                  <span role="status">
+                    {t("Empresa criada")}
+                    {criada.nome ? `: ${criada.nome}` : ""}
+                  </span>
+                </DialogDescription>
+              </DialogHeader>
+              <FormPessoaComContato
+                key={criada.id}
+                empresaId={criada.id}
+                rotuloSecundario={t("Pular por agora")}
+                onSecundario={irParaEmpresa}
+                onSalvandoChange={setSalvandoPessoa}
+                onSalvo={irParaEmpresa}
+              />
+            </>
+          ) : (
+            <>
           <DialogHeader>
             <DialogTitle>{t("Nova empresa")}</DialogTitle>
           </DialogHeader>
@@ -375,6 +514,8 @@ export function CompaniesListClient() {
               {saving ? t("Salvando…") : t("Criar")}
             </Button>
           </DialogFooter>
+            </>
+          )}
         </DialogContent>
       </Dialog>
     </div>

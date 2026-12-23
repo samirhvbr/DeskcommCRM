@@ -10,8 +10,10 @@ import { logger } from "@/lib/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 
-import { assertCatalogOrigin, downloadArtifact } from "./download";
+import { assertCatalogOrigin, assertServiceOrigin, downloadArtifact } from "./download";
 import { SQL_ERRORS } from "./erros-do-banco";
+import { aceitePendente } from "./aceite-do-turno";
+import type { ExtensionPermission } from "./capacidades";
 import { causaSegura, ExtensionError } from "./errors";
 import {
   lerManifestoAdmitido,
@@ -26,6 +28,13 @@ import {
   ehTipoDeOperacao,
 } from "./vocabulario";
 import { ExtensionServiceError, requireExtensionPlatformFor } from "./http";
+import {
+  cifrarSegredo,
+  CODIGO_CHAVE_DE_CIFRA_AUSENTE,
+  ehChaveDeCifraAusente,
+  garantirChaveDeCifra,
+  gerarSegredo,
+} from "./segredo-do-modulo";
 import {
   checkCompatibility,
   configurationSchema,
@@ -69,6 +78,8 @@ const installationRowSchema = z.object({
   version: z.string(),
   revision: z.number().int().positive(),
   removed_at: z.string().nullable(),
+  // O interruptor do módulo `connected` (migration 9437). Ausente numa linha lida antes da migration.
+  disabled_at: z.string().nullish(),
 });
 const bindingRowSchema = z.object({
   organization_id: uuid,
@@ -77,6 +88,11 @@ const bindingRowSchema = z.object({
   configuration: configurationSchema,
   revision: z.number().int(),
   deactivated_by_removal_at: z.string().nullable(),
+  // O aceite do dono da organização (#3076). `text[]` chega como lista; nulo só em banco cujo
+  // schema precede a 0798, e nesse caso a leitura devolve `[]` (nada aceito) em vez de explodir.
+  accepted_permissions: z.array(z.string()).nullable().optional(),
+  // Coluna da migration 9442. `default([])`: uma linha sem a coluna (leitura antiga) é "nada consentido".
+  consented_areas: z.array(z.string()).default([]),
 });
 const countRowSchema = z.object({
   installation_id: uuid,
@@ -129,6 +145,71 @@ function dbFailure(error: { code?: string; message?: string } | null): void {
     "Não foi possível confirmar o resultado. Consulte o histórico antes de repetir o pedido.",
     503,
   );
+}
+
+/**
+ * O aceite vigente da ORGANIZAÇÃO para esta instalação (#3076).
+ *
+ * Lido do banco e não do `input`: o pedido que só muda a densidade não carrega concessão, e
+ * presumir o que está gravado a partir do que o cliente mandou seria aceitar a palavra da tela
+ * como se fosse o ato do dono.
+ */
+async function lerAceiteVigente(
+  admin: ReturnType<typeof createAdminClient>,
+  organizationId: string,
+  installationId: string,
+): Promise<ExtensionPermission[]> {
+  const result = await admin
+    .from("organization_extensions")
+    .select("accepted_permissions")
+    .eq("organization_id", organizationId)
+    .eq("installation_id", installationId)
+    .maybeSingle();
+  dbFailure(result.error);
+  const row = z.object({ accepted_permissions: z.array(z.string()).nullable() }).nullable().parse(result.data);
+  return (row?.accepted_permissions ?? []) as ExtensionPermission[];
+}
+
+/**
+ * Módulo `connected` sem chave de cifra: a instalação não grava nada. Não está em `SQL_ERRORS`
+ * porque nenhuma função do banco levanta este código (o teste de `erros-do-banco` vigia o par).
+ */
+function erroDeChaveDeCifraAusente(error: Error): ExtensionServiceError {
+  return new ExtensionServiceError(CODIGO_CHAVE_DE_CIFRA_AUSENTE, error.message, 503);
+}
+
+/**
+ * Gera, cifra e guarda o segredo da instalação (`extension_installation_secrets`, admin client,
+ * `installation_id` explícito). Devolve `false` quando não conseguiu guardar.
+ *
+ * `ignoreDuplicates` (ON CONFLICT DO NOTHING): atualizar uma versão, ou repetir o mesmo recibo, não
+ * troca um segredo que já existe nem desfaz uma rotação. O segredo em claro nasce e morre aqui: não
+ * vai a log, a auditoria, ao recibo nem ao retorno. A exibição única é da rota de girar (tarefa 4).
+ */
+async function guardarSegredoDaInstalacao(
+  admin: ReturnType<typeof createAdminClient>,
+  installationId: string,
+): Promise<boolean> {
+  try {
+    const gravado = await admin
+      .from("extension_installation_secrets")
+      .upsert(
+        { installation_id: installationId, ciphertext: cifrarSegredo(gerarSegredo()) },
+        { onConflict: "installation_id", ignoreDuplicates: true },
+      );
+    if (gravado.error) {
+      logger.warn("[extensions] segredo do módulo não gravado", {
+        installation_id: installationId,
+        db_code: gravado.error.code ?? null,
+      });
+      return false;
+    }
+    return true;
+  } catch {
+    // Só o id da instalação: o texto do erro pode vir de quem manipulou o segredo.
+    logger.warn("[extensions] segredo do módulo não gerado", { installation_id: installationId });
+    return false;
+  }
 }
 
 function serviceError(code: keyof typeof SQL_ERRORS): ExtensionServiceError {
@@ -209,10 +290,10 @@ const OP_COLS =
   "id,kind,status,actor_id,organization_id,catalog_id,installation_id,publisher,name,version,entry,result,error_code,created_at,updated_at";
 const CATALOG_COLS = "id,origin,revision,digest,snapshot,admitted_at";
 const INSTALL_COLS =
-  "id,catalog_id,artifact_id,previous_artifact_id,publisher,name,version,revision,removed_at";
+  "id,catalog_id,artifact_id,previous_artifact_id,publisher,name,version,revision,removed_at,disabled_at";
 const ARTIFACT_COLS = "id,sha256,byte_length,manifest,document";
 const BINDING_COLS =
-  "organization_id,installation_id,enabled,configuration,revision,deactivated_by_removal_at";
+  "organization_id,installation_id,enabled,configuration,revision,deactivated_by_removal_at,accepted_permissions,consented_areas";
 
 /**
  * Leitura por lista de ids em lotes. O filtro `in` vai na URL do PostgREST; 256 uuids passam de
@@ -487,6 +568,33 @@ export async function listExtensions(user: AuthUser, org: ActiveOrg): Promise<Ex
     }
     return view;
   });
+  // Quem administra a instalação precisa saber se um módulo `connected` ainda não tem segredo
+  // (instalação com `secret_pending`): o botão vira "Gerar segredo". Só existência da linha; o
+  // texto, cifrado ou não, nunca sai daqui. Falha na leitura não derruba a lista.
+  if (canInstall) {
+    const conectadas = views.filter((view) => view.profile === "connected" && !view.removed_at);
+    if (conectadas.length > 0) {
+      try {
+        const segredos = await admin
+          .from("extension_installation_secrets")
+          .select("installation_id")
+          .in(
+            "installation_id",
+            conectadas.map((view) => view.id),
+          );
+        if (!segredos.error) {
+          const com = new Set(
+            ((segredos.data ?? []) as Array<{ installation_id: string }>).map(
+              (linha) => linha.installation_id,
+            ),
+          );
+          for (const view of conectadas) view.secret_pending = !com.has(view.id);
+        }
+      } catch {
+        // Sem a informação o botão aparece como "Gerar novo segredo", que também serve.
+      }
+    }
+  }
   return {
     organization_id: org.orgId,
     can_manage: org.role === "admin" && !user.support,
@@ -669,10 +777,17 @@ export async function admitExtensionCatalog(
   bytes: Uint8Array,
 ): Promise<ExtensionOperationView> {
   const snapshot = parseCatalog(bytes);
-  assertCatalogOrigin(snapshot.origin, {
+  const politicaDeOrigem = {
     localCatalogOrigin: env.EXTENSIONS_LOCAL_CATALOG_ORIGIN || null,
     appUrl: env.NEXT_PUBLIC_APP_URL,
-  });
+  };
+  assertCatalogOrigin(snapshot.origin, politicaDeOrigem);
+  // O endereço de serviço de módulo conectado (spec 33, F1) é a mesma regra de origem do catálogo.
+  for (const entrada of snapshot.entries) {
+    if (entrada.service_origin !== undefined) {
+      assertServiceOrigin(entrada.service_origin, politicaDeOrigem);
+    }
+  }
   const digest = createHash("sha256").update(bytes).digest("hex");
   const result = await createAdminClient().rpc("fn_extensions_admit_catalog", {
     p_actor: actorId,
@@ -801,6 +916,17 @@ export async function installExtension(
     }
     return falha;
   }
+  // Módulo `connected` guarda um segredo cifrado: sem chave de cifra a instalação NÃO é gravada.
+  // Falha aqui, antes de `fn_extensions_finish_install`: o recibo fica em preparação, quem pediu
+  // configura `AI_CRED_AES_KEY` e repete o mesmo pedido para retomá-lo.
+  if (manifest.profile === "connected") {
+    try {
+      garantirChaveDeCifra();
+    } catch (error) {
+      if (ehChaveDeCifraAusente(error)) throw erroDeChaveDeCifraAusente(error);
+      throw error;
+    }
+  }
   // Só esta transação publica. Falha de conexão daqui em diante deixa resultado
   // a reconciliar; não transforma uma confirmação possivelmente consumada em failed.
   const finished = await admin.rpc("fn_extensions_finish_install", {
@@ -813,6 +939,13 @@ export async function installExtension(
   });
   dbFailure(finished.error);
   const operation = operationView(finished.data);
+  // O segredo nasce DEPOIS de a instalação existir (precisa do `installation_id`). Se a gravação
+  // falhar, a instalação continua válida e o resultado diz `secret_pending`: a rota de girar o
+  // segredo (tarefa 4) gera o primeiro. A repetição do pedido também tenta de novo.
+  const segredoPendente =
+    manifest.profile === "connected" && operation.status === "completed" && operation.installation_id
+      ? !(await guardarSegredoDaInstalacao(admin, operation.installation_id))
+      : false;
   if (appliedSchema.parse(finished.data).applied_now) {
     await audit(
       operation.kind === "update"
@@ -840,7 +973,7 @@ export async function installExtension(
           },
     );
   }
-  return operation;
+  return segredoPendente ? { ...operation, secret_pending: true } : operation;
 }
 
 export async function cancelExtensionInstall(
@@ -987,26 +1120,77 @@ export async function removeExtension(
   return operation;
 }
 
+/**
+ * O interruptor, por instalação, do módulo `connected` (spec 33, D8): desliga ou liga de novo sem
+ * desinstalar. Esta função só GUARDA o estado (`disabled_at`); quem o lê para negar acesso é a F2/F4.
+ * A auditoria é uma linha da instância e só quando ESTA chamada aplicou: a repetição idempotente do
+ * mesmo recibo não grava. Não há linha por organização, porque nenhum vínculo é tocado.
+ */
+export async function switchExtension(
+  actorId: string,
+  operationId: string,
+  installationId: string,
+  input: { expected_installation_revision: number; disabled: boolean },
+): Promise<ExtensionOperationView> {
+  const result = await createAdminClient().rpc("fn_extensions_set_switch", {
+    p_actor: actorId,
+    p_operation: operationId,
+    p_installation: installationId,
+    p_disabled: input.disabled,
+    p_expected_installation_revision: input.expected_installation_revision,
+  });
+  dbFailure(result.error);
+  const operation = operationView(result.data);
+  if (appliedSchema.parse(result.data).applied_now) {
+    await audit({
+      action: "extension.switched",
+      actorUserId: actorId,
+      actingAsPlatformAdmin: true,
+      resourceType: "extension_installation",
+      resourceId: installationId,
+      metadata: { operation_id: operation.id, disabled: input.disabled },
+    });
+  }
+  return operation;
+}
+
 export async function configureExtension(
   actorId: string,
   organizationId: string,
   installationId: string,
   operationId: string,
-  input: { expected_revision: number; enabled: boolean; configuration: ExtensionConfiguration },
+  input: {
+    expected_revision: number;
+    enabled: boolean;
+    configuration: ExtensionConfiguration;
+    /** O conjunto ACEITO neste ato (#3076). Ausente = nenhuma concessão nova. */
+    accept_permissions?: ExtensionPermission[];
+  },
 ): Promise<ExtensionOperationView> {
   const admin = createAdminClient();
-  // A ativação usa o mesmo contrato de leitura/instalação antes da mutação.
-  if (input.enabled) {
-    const result = await admin
+  /**
+   * O manifesto vigente é a fonte do que o pacote PEDE, mas só é lido quando o ato precisa dele:
+   * ativar (compatibilidade + cobertura do fluxo de turno) ou conceder aceite (só se aceita o que
+   * a versão DECLARA).
+   *
+   * Desativar sem conceder nada não precisa do manifesto — e não deve precisar: a reversão não
+   * pode depender de ler o artefato, e a repetição da MESMA chave de idempotência tem de chegar à
+   * RPC (que devolve o recibo, `applied_now: false`) sem exigir tabela nenhuma. Ler sempre
+   * transformava "reenviei o pedido" em `extension_installation_not_found`.
+   */
+  const precisaDoManifesto = input.enabled || input.accept_permissions !== undefined;
+  let manifest: ExtensionManifest | null = null;
+  if (precisaDoManifesto) {
+    const instalacao = await admin
       .from("extension_installations")
       .select("artifact_id,removed_at")
       .eq("id", installationId)
       .maybeSingle();
-    dbFailure(result.error);
+    dbFailure(instalacao.error);
     const installed = z
       .object({ artifact_id: uuid, removed_at: z.string().nullable() })
       .nullable()
-      .parse(result.data);
+      .parse(instalacao.data);
     if (!installed) throw serviceError("extension_installation_not_found");
     // Removida: a RPC recusa com `extension_removed` (ou devolve o recibo de uma repetição);
     // conferir a compatibilidade antes daria o motivo errado.
@@ -1017,13 +1201,41 @@ export async function configureExtension(
         .eq("id", installed.artifact_id)
         .single();
       dbFailure(artifact.error);
-      if (
-        !checkCompatibility(admittedManifest(artifactRowSchema.parse(artifact.data))).compatible
-      ) {
+      manifest = admittedManifest(artifactRowSchema.parse(artifact.data));
+      if (input.enabled && !checkCompatibility(manifest).compatible) {
         throw new ExtensionError("extension_incompatible");
       }
     }
   }
+
+  /**
+   * O ACEITE, conferido ANTES da RPC (que confere de novo).
+   *
+   * Três regras, e a ordem importa:
+   *
+   *   1. só se aceita o que a versão vigente DECLARA — aceitar um nome que o manifesto não tem
+   *      seria conceder autoridade para um efeito que o pacote não exerce;
+   *   2. o conjunto informado substitui o anterior (não é delta): um delta somado esconderia a
+   *      permissão que a organização aceitou antes e que esta versão já não pede;
+   *   3. ativar exige COBERTURA do que o fluxo usa. É a "verificação dessa mudança nas
+   *      atualizações" do mantenedor: uma versão que passa a pedir `turn.handoff` não herda o
+   *      aceite de `turn.send`, e a ativação falha com o código que a tela sabe transformar em
+   *      "Autorizar". Desativar nunca é bloqueado — a reversão não depende de aceite.
+   */
+  if (manifest !== null && input.accept_permissions !== undefined) {
+    const declaradas = manifest.permissions as readonly ExtensionPermission[];
+    if (input.accept_permissions.some((permissao) => !declaradas.includes(permissao))) {
+      throw serviceError("extension_invalid_input");
+    }
+  }
+  if (manifest !== null && input.enabled) {
+    const aceitas = input.accept_permissions ?? (await lerAceiteVigente(admin, organizationId, installationId));
+    const fluxo = manifest.contributions.turn_flow;
+    if (fluxo !== undefined && aceitePendente({ declaradas: manifest.permissions, aceitas, fluxo }).length > 0) {
+      throw serviceError("extension_permission_not_accepted");
+    }
+  }
+
   const result = await admin.rpc("fn_extensions_configure", {
     p_actor: actorId,
     p_organization: organizationId,
@@ -1032,6 +1244,10 @@ export async function configureExtension(
     p_expected_revision: input.expected_revision,
     p_enabled: input.enabled,
     p_configuration: input.configuration,
+    // `null` = "não estou concedendo nada agora"; a RPC preserva o aceite vigente. Mandar o
+    // conjunto vazio apagaria concessões antigas numa troca de densidade, que é o oposto de
+    // "instalar não é autorizar" — seria "configurar é revogar".
+    p_accepted_permissions: input.accept_permissions ?? null,
   });
   dbFailure(result.error);
   const operation = operationView(result.data);
@@ -1046,6 +1262,11 @@ export async function configureExtension(
         operation_id: operation.id,
         expected_revision: input.expected_revision,
         enabled: input.enabled,
+        // O aceite entra na AUDITORIA: é o ato que autoriza o efeito, e quem audita precisa ver
+        // a concessão e não só a ativação que ela permitiu.
+        ...(input.accept_permissions !== undefined
+          ? { accepted_permissions: input.accept_permissions }
+          : {}),
       },
     });
   }

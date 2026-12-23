@@ -44,7 +44,11 @@
  * unitário. O I/O fica em quem chama.
  */
 import { PROVEDORES } from "./provedores";
-import type { DecisaoDeTranscricao } from "@/lib/messaging/media/escada-de-transcricao";
+import {
+  PROVEDOR_DE_SERVICO_COMPATIVEL,
+  type DecisaoDeTranscricao,
+} from "@/lib/messaging/media/escada-de-transcricao";
+import { transcreveAudio } from "@/lib/agent-engine/edge/llm/capabilities";
 import { PONTO_POR_ID, type PontoDeIa } from "./registro";
 
 /** De onde a escolha efetiva veio — vai para a tela e para o log. */
@@ -67,6 +71,20 @@ export type OrigemDaEscolha =
    * a 3ª chamada foi ao modelo do agente, por cima do binding (`fecharOTurno`).
    */
   | "reserva_de_formato"
+  /**
+   * A reserva de MODELO CONFIGURADA na versão do agente atendeu a chamada
+   * depois de o principal falhar por cota, servidor ou tempo esgotado (#4600).
+   * Linha própria porque o custo e o modelo são OUTROS: sem ela, Execuções
+   * mostraria a chamada que falhou e não a que respondeu ao cliente.
+   */
+  | "reserva_do_modelo"
+  /**
+   * A assinatura do ChatGPT recusou a chamada (limite de uso, login, servidor
+   * ou rede) e a chave de reserva da organização respondeu (#6304). Linha
+   * própria porque a linha de sucesso precisa dizer que a chamada caiu na
+   * reserva — antes só o `provider` mudava e o motivo da queda sumia.
+   */
+  | "reserva_da_assinatura"
   | "padrao_da_organizacao"
   /** O Jev mediu e a nota dele decidiu. Também a linha de falha do clima sem reserva (ver Execuções). */
   | "jev"
@@ -87,7 +105,15 @@ export type OrigemDaEscolha =
    */
   | "reserva_do_jev"
   /** Observação: a IA de sempre falhou, e a nota do Jev, já medida, decidiu. */
-  | "jev_cobriu";
+  | "jev_cobriu"
+  /**
+   * A chave da instalação atendeu (origem `padrao` do gateway). O provedor dela
+   * pode não ser o do ponto nem o da organização, mesmo com o binding ligado
+   * (a credencial dele não decifrou, ou o par era inválido). Por isso não vira
+   * `variavel_de_ambiente`: o aviso de saldo não tem como saber se o ponto
+   * trocou de provedor, e na dúvida continua avisando (#5572).
+   */
+  | "chave_da_instalacao";
 
 export const EXPLICACAO_DA_ORIGEM: Record<OrigemDaEscolha, string> = {
   agente_publicado: "Definido na versão publicada do agente.",
@@ -103,6 +129,10 @@ export const EXPLICACAO_DA_ORIGEM: Record<OrigemDaEscolha, string> = {
     "O modelo econômico não respondeu; a chamada foi repetida no modelo de antes, e o resultado dessa repetição aparece numa linha própria.",
   reserva_de_formato:
     "O modelo escolhido para este ponto devolveu o resultado fora do formato duas vezes; a chamada foi repetida no modelo do agente.",
+  reserva_do_modelo:
+    "O modelo principal não estava disponível (cota, servidor ou tempo esgotado); a reserva configurada no agente respondeu esta chamada.",
+  reserva_da_assinatura:
+    "A assinatura do ChatGPT não respondeu (limite de uso, login ou servidor); a chave de reserva da organização respondeu esta chamada.",
   padrao_da_organizacao: "Usando o padrão da organização.",
   fixo_do_produto: "O produto resolve este ponto sozinho — não há modelo a escolher.",
   // Duas origens, uma por desfecho: a frase única ("se ele está em observação,
@@ -115,6 +145,7 @@ export const EXPLICACAO_DA_ORIGEM: Record<OrigemDaEscolha, string> = {
   jev_teste: "Teste na tela do roteador — não entra na comparação.",
   reserva_do_jev: "O Jev não respondeu; a IA de sempre mediu no lugar dele.",
   jev_cobriu: "A IA de sempre falhou, mas o Jev já tinha medido esta mensagem: nada se perdeu.",
+  chave_da_instalacao: "A chave da instalação atendeu: a empresa não tinha, para este ponto, uma chave própria que funcionasse.",
 };
 
 /** Uma linha de `ai_purpose_bindings`, já filtrada por organização. */
@@ -124,6 +155,11 @@ export interface LinhaDeBinding {
   credential_id: string | null;
   model_id: string;
   base_url: string | null;
+  /**
+   * Idioma da ESCUTA deste ponto (#4713). Só o ponto de transcrição lê a
+   * coluna; opcional aqui para quem monta a linha em teste não precisar dela.
+   */
+  languages?: string[] | null;
   is_enabled: boolean;
 }
 
@@ -184,6 +220,12 @@ export interface DecisaoDeBinding {
    * existir voltaria a ser uma falha muda.
    */
   avisos: string[];
+  /**
+   * Idiomas configurados no PONTO (#4713) — hoje só o serviço compatível com
+   * OpenAI do ponto de transcrição tem este campo. `null` = nenhum, e o
+   * serviço detecta sozinho.
+   */
+  languages?: string[] | null;
   /**
    * O que valeria SEM a economia — só quando `origem` é
    * `economico_do_provedor`. O seam tenta este modelo se o econômico falhar:
@@ -398,8 +440,17 @@ export interface ModeloDoCatalogoEconomico {
  * - `habilitados` não vazio restringe a escolha: a organização que limitou os
  *   modelos tomaria `LlmModelNotEnabledError` em todo turno.
  * - Desempate determinístico: menor saída, depois o id em ordem DECRESCENTE —
- *   entre `gemini-2.0-flash` e `gemini-2.5-flash-lite` (mesmo preço), a versão
- *   mais nova.
+ *   entre dois ids do MESMO preço, a versão mais nova. O par que motivou a regra
+ *   era `gemini-2.0-flash` × `gemini-2.5-flash-lite` (10/40 cada); os dois são
+ *   404 desde 18/11/2026 (#4925), e por isso existe `aposentadoNoProvedor`.
+ * - `aposentadoNoProvedor`: candidato que o provedor não serve mais sai da
+ *   corrida, INDEPENDENTE de ter preço. São dois eixos: preço respondo "quanto
+ *   custa", este responde "ainda existe". Antes dele, os Gemini aposentados eram
+ *   os mais baratos do Google (10/40) e o tier econômico os escolhia — 404 em
+ *   todo turno, escondido pelo fail-open. Com o filtro, o econômico do Google é
+ *   o `gemini-3.1-flash-lite` (25/150), o mais barato que o provedor ainda serve.
+ *   Também NÃO depende de `temPrecoNoMotor`: se o modelo ATUAL é um aposentado,
+ *   a troca continua acontecendo quando há um vivo mais barato.
  * - `temPrecoNoMotor`: o catálogo ter preço não basta — quem COBRA é a tabela do
  *   motor (`precoDoModelo`). Se o atual é cobrado e o candidato não, a troca faz
  *   o custo sair null e a chamada some do teto. Vem de quem chama para este
@@ -411,6 +462,7 @@ export function escolherModeloEconomico(
   modeloAtual: string | null,
   habilitados: readonly string[] = [],
   temPrecoNoMotor?: (modelId: string) => boolean,
+  aposentadoNoProvedor?: (modelId: string) => boolean,
 ): string | null {
   if (!PROVEDORES_COM_CATALOGO_CURADO.has(provider) || modeloAtual === null) return null;
   const doProvedor = catalogo.filter(
@@ -426,6 +478,7 @@ export function escolherModeloEconomico(
   const exigePrecoNoMotor = temPrecoNoMotor !== undefined && temPrecoNoMotor(modeloAtual);
   const candidatos = doProvedor
     .filter((m) => habilitados.length === 0 || habilitados.includes(m.model_id))
+    .filter((m) => aposentadoNoProvedor === undefined || !aposentadoNoProvedor(m.model_id))
     .filter((m) => !exigePrecoNoMotor || temPrecoNoMotor(m.model_id))
     .sort(
       (a, b) =>
@@ -495,11 +548,36 @@ export function decidirBinding(entrada: EntradaDaDecisao): DecisaoDeBinding {
         avisos,
       };
     }
+    if (escada.origem === "nada") {
+      // #6324: a escada terminou em "nada" e o provedor escolhido não tem
+      // leitura de áudio — o operador precisa ver no ponto que as notas de voz
+      // não serão transcritas, e não só um "—" silencioso.
+      if (
+        !transcreveAudio(
+          entrada.padraoDaOrganizacao.provider,
+          entrada.padraoDaOrganizacao.defaultModel ?? "",
+        )
+      ) {
+        avisos.push(
+          "O provedor escolhido não tem leitura de áudio e não há chave de transcrição utilizável: notas de voz do cliente não serão transcritas. Cadastre uma chave da OpenAI ou do ElevenLabs para o agente ouvir áudios.",
+        );
+      }
+    }
+    // O ENDEREÇO e o IDIOMA do ponto (#4713) voltam para a tela quando o
+    // degrau anunciado é o serviço da própria organização: é neles que o
+    // operador edita o que já está gravado. Nos demais degraus não há o que
+    // editar aqui, e devolver um `base_url` de linha antiga deixaria o cartão
+    // mostrando um endereço que ninguém vai usar.
+    const doServicoDaOrganizacao =
+      entrada.binding?.is_enabled === true &&
+      entrada.binding.provider === escada.anuncio.provider &&
+      entrada.binding.provider === PROVEDOR_DE_SERVICO_COMPATIVEL;
     return {
       provider: escada.anuncio.provider,
       modelId: escada.anuncio.modelId,
-      credentialId: null,
-      baseUrl: null,
+      credentialId: doServicoDaOrganizacao ? entrada.binding!.credential_id : null,
+      baseUrl: doServicoDaOrganizacao ? entrada.binding!.base_url : null,
+      languages: doServicoDaOrganizacao ? (entrada.binding!.languages ?? null) : null,
       origem: "fixo_do_produto",
       motivo: escada.motivo,
       avisos,

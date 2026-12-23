@@ -15,8 +15,10 @@
  *      e religar sozinho piora; SCAN_QR_CODE também não — tem gente no celular.
  *   3. REDRIVE: mensagens `sent_via in ('ai','automation','system')` presas em `queued` cuja sessão está
  *      WORKING são reenviadas pelo WAHA (com espaçamento anti-rajada) e marcadas
- *      `sent`. Só linhas ainda `queued` entram, então nada é reenviado duas vezes
- *      pelo mesmo caminho — e, desde 14/09/2026, o eco da mensagem reenviada não
+ *      `sent`. Só entra a linha que ESPERA (`queued_reason` carimbado, sem
+ *      `external_id`), e o vigia a trava tirando o motivo antes de enviar: o
+ *      envio em voo, o que saiu sem ser marcado e o que outro vigia levou não
+ *      são reenviados (#6722) — e, desde 14/09/2026, o eco da mensagem reenviada não
  *      fica duplicado na conversa nem prende a mensagem em `queued` (ver
  *      `markRedriveSent` e `removeRedriveEcho`). Antes esta linha dizia "nunca
  *      duplicadas", e o eco provava o contrário.
@@ -28,9 +30,22 @@
 import type pg from 'pg';
 
 import { canonicalWahaExternalId, chatIdFromWaMessageId, parseWahaMessageId, wahaEchoExternalIds } from '@/lib/waha/message-id';
-import { chatIndividualDaMensagem, chatSegueNaFicha } from '@/lib/waha/ultima-recebida';
+import { chatIndividualDaMensagem, chatSegueNaFicha, telefoneDoDestino } from '@/lib/waha/ultima-recebida';
 import { lerNumerosDeTeste, numeroPodeTestar, preGoLiveAtivo } from '@/lib/ai/elegibilidade/pre-go-live';
 import { canalDesativado } from '@/lib/channels/desativado';
+import {
+  conversaEncerradaParaEnvioInstitucional,
+  ehMensagemInstitucional,
+} from '@/lib/messaging/modo-de-envio';
+import {
+  CHAVE_DO_VIGIA_DE_STARTING,
+  decidirStartingPreso,
+  estadoParaMetadata,
+  lerEstadoDoVigia,
+  limitesDoStartingPreso,
+  temEstadoDoVigia,
+  type EstadoDoVigiaDeStarting,
+} from '@/lib/channels/starting-preso';
 
 import type { Logger } from '../../obs/logger';
 
@@ -45,6 +60,8 @@ export interface WatchdogConfig {
   redriveBatchSize: number;
   /** espaçamento entre redrives (base + jitter) */
   redriveSpacingMs: number;
+  /** prazo do `sendText` do redrive; padrão 15 s. Injetável para o teste do timeout (#6722) */
+  redriveTimeoutMs?: number;
 }
 
 interface WahaSession {
@@ -93,6 +110,107 @@ async function fetchWahaSessions(cfg: WatchdogConfig): Promise<WahaSession[] | n
   }
 }
 
+/**
+ * Para a sessão no transporte, SEM logout.
+ *
+ * É metade do restart manual que o operador faz em Conexões (stop + start):
+ * `logout` descartaria a credencial e obrigaria a escanear o QR de novo — o
+ * preço que ninguém quer pagar por uma trava que pode ceder no próximo start.
+ * 404/409/422 contam como "já está parada", que é o efeito desejado.
+ */
+async function stopWahaSession(cfg: WatchdogConfig, name: string): Promise<boolean> {
+  try {
+    const res = await fetch(
+      `${cfg.wahaBaseUrl}/api/sessions/${encodeURIComponent(name)}/stop`,
+      {
+        method: 'POST',
+        headers: { 'X-Api-Key': cfg.wahaApiKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    return res.ok || res.status === 404 || res.status === 409 || res.status === 422;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reinicia a sessão presa em `STARTING`: stop + start, como o botão Reconectar
+ * no modo padrão.
+ *
+ * `start` sozinho não serve: o WAHA responde 422 para uma sessão que ele já
+ * considera subindo, e é exatamente esse o estado do defeito — o `start` seria
+ * aceito como sucesso sem mexer em nada, e o vigia mentiria para si mesmo a cada
+ * tick. Parar primeiro é o que devolve ao transporte a chance de subir limpo.
+ */
+export async function restartWahaSession(cfg: WatchdogConfig, name: string): Promise<boolean> {
+  if (!(await stopWahaSession(cfg, name))) return false;
+  return startWahaSession(cfg, name);
+}
+
+/** Idade do status no espelho, ou `null` quando o carimbo não veio na leitura. */
+export function idadeNoStatusEmMs(carimbo: unknown, agoraMs: number): number | null {
+  if (carimbo === null || carimbo === undefined) return null;
+  const ms =
+    carimbo instanceof Date
+      ? carimbo.getTime()
+      : typeof carimbo === 'string'
+        ? Date.parse(carimbo)
+        : Number.NaN;
+  if (!Number.isFinite(ms)) return null;
+  return Math.max(0, agoraMs - ms);
+}
+
+/**
+ * Grava o contador do vigia em `channel_sessions.metadata`.
+ *
+ * `||` de jsonb e não escrita do blob inteiro: `metadata` é compartilhado com
+ * `ai_gate`, `pre_go_live` e o resto, e sobrescrevê-lo apagaria configuração de
+ * canal por causa de um contador.
+ */
+async function gravarEstadoDoVigia(
+  pool: pg.Pool,
+  ids: string[],
+  estado: EstadoDoVigiaDeStarting,
+  log: Logger,
+): Promise<void> {
+  if (ids.length === 0) return;
+  try {
+    await pool.query(
+      `update channel_sessions
+          set metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object($2::text, $3::jsonb)
+        where id = any($1::uuid[])`,
+      [ids, CHAVE_DO_VIGIA_DE_STARTING, JSON.stringify(estadoParaMetadata(estado))],
+    );
+  } catch (err) {
+    // Sem contador o vigia não sabe onde parou; seguir sem gravar reiniciaria o
+    // limite a cada tick. O tick não cai por isso, mas o operador precisa saber.
+    log.warn('watchdog: não consegui gravar o contador do STARTING preso', {
+      channel_session_ids: ids,
+      error: (err instanceof Error ? err.message : String(err)).slice(0, 120),
+    });
+  }
+}
+
+/** Limpa o contador quando a sessão saiu de `STARTING` — o próximo episódio começa do zero. */
+async function limparEstadoDoVigia(pool: pg.Pool, ids: string[], log: Logger): Promise<void> {
+  if (ids.length === 0) return;
+  try {
+    await pool.query(
+      `update channel_sessions
+          set metadata = coalesce(metadata, '{}'::jsonb) - $2::text
+        where id = any($1::uuid[]) and metadata ? $2::text`,
+      [ids, CHAVE_DO_VIGIA_DE_STARTING],
+    );
+  } catch (err) {
+    log.warn('watchdog: não consegui limpar o contador do STARTING preso', {
+      channel_session_ids: ids,
+      error: (err instanceof Error ? err.message : String(err)).slice(0, 120),
+    });
+  }
+}
+
 /** Corrige o espelho channel_sessions para o status REAL do WAHA e retoma STOPPED. */
 export async function reconcileSessions(
   pool: pg.Pool,
@@ -113,18 +231,85 @@ export async function reconcileSessions(
     // Arquivada não é nossa: a exclusão desloga o aparelho. Uma sessão STOPPED
     // órfã no transporte não pode voltar a receber mensagem num canal que a UI
     // já não mostra.
-    const { rows: nossas } = await pool.query<{ id: string; status: string }>(
+    const { rows: nossas } = await pool.query<{
+      id: string;
+      status: string;
+      last_status_change_at: Date | string | null;
+      metadata: unknown;
+    }>(
       // `to_jsonb(cs) ->> 'archived_at'` em vez de `cs.archived_at`, como em
       // `agent/followup-turn.ts:254` e pelo mesmo motivo: a coluna nasce na
       // migration 0106 e, num clone que subiu o código sem aplicá-la,
       // referenciá-la direto derruba o tick INTEIRO com 42703 — levando junto o
       // redrive das mensagens em fila, que roda depois desta função.
-      `select cs.id, cs.status from channel_sessions cs
+      `select cs.id, cs.status, cs.last_status_change_at, cs.metadata from channel_sessions cs
        where cs.waha_session_name = $1 and to_jsonb(cs) ->> 'archived_at' is null`,
       [s.name],
     );
     if (signal?.aborted) break;
     if (nossas.length === 0) continue;
+
+    // ─── SESSÃO PRESA EM `STARTING` (#4870) ────────────────────────────────
+    //
+    // `STARTING` é o estado normal de todo boot e o estado do defeito quando não
+    // sai dele: a sessão fica dias sem receber, e nada religa nem avisa. O
+    // relógio é o `last_status_change_at` do espelho (sobrevive a deploy), o
+    // prazo/intervalo/limite vêm de `starting-preso.ts` — o MESMO que o aviso de
+    // saúde usa — e o contador mora em `metadata`.
+    //
+    // `WORKING` nunca entra aqui: a guarda é `wahaStatus === 'STARTING'`, e
+    // `decidirStartingPreso` repete a checagem. Uma sessão conectada não pode
+    // sofrer restart por este caminho hoje nem depois.
+    if (wahaStatus === 'STARTING') {
+      const agoraMs = Date.now();
+      const estado = lerEstadoDoVigia(nossas[0]?.metadata);
+      const decisao = decidirStartingPreso({
+        status: wahaStatus,
+        // O carimbo só mede o STARTING quando o espelho já está em STARTING: com o
+        // espelho em outro status, ele é a idade DESSE status, e um boot recém-
+        // -começado pareceria preso há dias.
+        msNoStatus:
+          nossas[0]?.status === 'STARTING'
+            ? idadeNoStatusEmMs(nossas[0]?.last_status_change_at, agoraMs)
+            : null,
+        estado,
+        agoraMs,
+        limites: limitesDoStartingPreso(),
+      });
+      if (decisao.acao === 'reiniciar') {
+        if (signal?.aborted) break;
+        const reiniciou = await restartWahaSession(cfg, s.name);
+        if (reiniciou) {
+          await gravarEstadoDoVigia(
+            pool,
+            nossas.map((n) => n.id),
+            { tentativas: decisao.tentativas, ultimoRestartEm: agoraMs, esgotado: false },
+            log,
+          );
+          log.warn('watchdog: sessão presa em STARTING foi reiniciada', {
+            waha_session: s.name,
+            tentativa: decisao.tentativas,
+          });
+        }
+      } else if (decisao.acao === 'esgotado' && decisao.avisarAgora) {
+        await gravarEstadoDoVigia(
+          pool,
+          nossas.map((n) => n.id),
+          { tentativas: decisao.tentativas, ultimoRestartEm: estado.ultimoRestartEm, esgotado: true },
+          log,
+        );
+        // O aviso que o operador lê é o da Central, e ele sai pelo aviso de
+        // saúde (`restartsEsgotados`). Este log é a prova no `.log` do worker.
+        log.error('watchdog: sessão presa em STARTING estourou o limite de restarts', {
+          waha_session: s.name,
+          tentativas: decisao.tentativas,
+        });
+      }
+    } else if (temEstadoDoVigia(nossas[0]?.metadata)) {
+      // Saiu de `STARTING` (voltou a `WORKING`, caiu para `STOPPED`, virou
+      // `FAILED`): o episódio acabou, e o próximo começa com o limite inteiro.
+      await limparEstadoDoVigia(pool, nossas.map((n) => n.id), log);
+    }
 
     let nextStatus = wahaStatus;
     if (deveRetomarSessao(wahaStatus)) {
@@ -155,7 +340,7 @@ export async function reconcileSessions(
     // O desligamento espera este laço antes de fechar o pool.
     const { rows } = await pool.query<{ id: string; status: string }>(
       `update channel_sessions
-          set status = $2, updated_at = now()
+          set status = $2, last_status_change_at = now(), updated_at = now()
         where waha_session_name = $1
           and to_jsonb(channel_sessions) ->> 'archived_at' is null
           and status is distinct from $2
@@ -188,6 +373,8 @@ interface QueuedRow {
   phone_number: string | null;
   is_group: boolean;
   group_chat_id: string | null;
+  /** O motivo da espera, devolvido à linha se o reenvio não sair (#6722). */
+  queued_reason: string;
 }
 
 /**
@@ -382,6 +569,41 @@ async function stampExternalIdAfterEcho(
 }
 
 /**
+ * Desfaz a trava de `redriveQueued` quando o envio NÃO saiu: repõe o motivo e a
+ * linha volta a esperar o próximo tique. Só enquanto ela ainda é `queued`.
+ *
+ * BLINDADO: se a escrita falhar, a linha fica `queued` sem motivo — o vigia não
+ * a pega mais e o `recover-stuck-messages` a mostra na Central. Não sair é o
+ * desfecho que a doutrina aceita; sair duas vezes, não (#6722).
+ */
+async function devolverAFila(pool: pg.Pool, m: QueuedRow, log: Logger): Promise<void> {
+  try {
+    await pool.query(
+      `update messages set metadata = metadata || jsonb_build_object('queued_reason', $3::text)
+       where id = $1 and organization_id = $2 and status = 'queued'`,
+      [m.id, m.organization_id, m.queued_reason],
+    );
+  } catch (err) {
+    log.warn('watchdog: a mensagem não saiu e não voltou à fila — fica para a Central', {
+      message_id: m.id,
+      error: (err instanceof Error ? err.message : String(err)).slice(0, 120),
+    });
+  }
+}
+
+/**
+ * Erro de conexão que PROVA que o pedido não chegou ao provedor: recusado ou
+ * sem nome resolvido. Timeout e reset depois de conectar não provam nada — o
+ * WAHA pode ter recebido e mandado (#6722).
+ */
+const SEM_CONEXAO = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']);
+function pedidoNaoChegou(err: unknown): boolean {
+  const causa: unknown = err instanceof Error ? err.cause : undefined;
+  const code = typeof causa === 'object' && causa !== null && 'code' in causa ? causa.code : undefined;
+  return typeof code === 'string' && SEM_CONEXAO.has(code);
+}
+
+/**
  * Reenvia mensagens AI presas em queued com sessão WORKING.
  *
  * `signal` é o do desligamento (#2823) e é OPCIONAL: sem ele o lote anda inteiro
@@ -398,7 +620,8 @@ export async function redriveQueued(
 ): Promise<number> {
   const { rows } = await pool.query<QueuedRow>(
     `select m.id, m.organization_id, m.conversation_id, m.contact_id, m.body, s.waha_session_name,
-            c.wa_identity, c.wa_lid, c.phone_number, v.is_group, v.group_chat_id
+            c.wa_identity, c.wa_lid, c.phone_number, v.is_group, v.group_chat_id,
+            m.metadata->>'queued_reason' as queued_reason
      from messages m
      join channel_sessions s on s.id = m.channel_session_id and s.organization_id = m.organization_id
      join conversations v on v.id = m.conversation_id and v.organization_id = m.organization_id
@@ -419,6 +642,18 @@ export async function redriveQueued(
        -- conta as que ficaram sem resgate é o bloco logo abaixo — silêncio aqui
        -- é o que fez este defeito durar.
        and s.waha_session_name is not null
+       -- ─── Só a linha que ESPERA, nunca a que está saindo (#6722) ─────────
+       --
+       -- O envio normal grava 'queued', chama o provedor e só depois marca
+       -- 'sent'. Sem motivo carimbado, a linha é um PRIMEIRO envio em voo — ou
+       -- que saiu e não foi marcado —, e reenviá-la é mandar duas vezes. Quem a
+       -- deixa parada de propósito sem chamar o provedor carimba queued_reason.
+       -- Com external_id o provedor já a aceitou.
+       -- O replay do handler (send-ledger → messages/_handler) trava pelo
+       -- mesmo UPDATE (travarLinhaQueEspera): vigia e replay não levam a
+       -- mesma linha.
+       and m.metadata->>'queued_reason' is not null
+       and m.external_id is null
        and m.created_at < now() - make_interval(secs => $1 / 1000.0)
      order by m.created_at
      limit $2`,
@@ -452,7 +687,8 @@ export async function redriveQueued(
     // o recibo; só o próximo item é recusado, e a mensagem recusada continua
     // `queued` para o tique do processo que subir depois.
     if (signal?.aborted) break;
-    const chatId = chatIdOf(m, await ultimaRecebidaDaFicha(pool, m, log));
+    const ultimoRecebido = await ultimaRecebidaDaFicha(pool, m, log);
+    const chatId = chatIdOf(m, ultimoRecebido);
     if (chatId === null || m.body === null) {
       log.warn('watchdog: queued sem destino/corpo — pulada', { message_id: m.id });
       continue;
@@ -464,16 +700,41 @@ export async function redriveQueued(
     // exatamente isso que o `pnpm typecheck` pegou na primeira versão deste
     // conserto (TS2304: Cannot find name 'jaSaiu').
     let jaSaiu = false;
+    // Só quem TRAVOU devolve: repor o motivo numa linha que outro vigia levou
+    // seria armá-la para um terceiro envio.
+    let travou = false;
+    // A partir do `fetch` o pedido pode ter chegado ao WAHA: só volta à fila
+    // com prova de que não chegou (#6722).
+    let chamouProvedor = false;
     try {
       // A lista pode mudar enquanto a mensagem espera ou entre itens do lote.
       // Este redrive fala direto com o WAHA, portanto também precisa da guarda
       // do sink. Falha de leitura cai no catch e NÃO envia.
-      const { rows: acesso } = await pool.query<{ metadata: unknown; phone_number: string | null; operante: boolean }>(
-        `select s.metadata, c.phone_number, public.fn_org_operante(m.organization_id) as operante
-         from messages m
+      const { rows: acesso } = await pool.query<{
+        metadata: unknown;
+        phone_number: string | null;
+        operante: boolean;
+        conversation_status?: string | null;
+        message_metadata?: unknown;
+      }>(
+        // A TRAVA (#6722): tirar o motivo É o claim, atômico no UPDATE — o mesmo
+        // de `reenvio-desacelerado.handler.ts`. Só um vigia leva a linha; o
+        // outro lê zero linhas e segue. Não passa por `sending`: o
+        // `recover-stuck-messages` falha `sending` pela idade de `created_at`, e
+        // a linha que esperou o canal já nasce velha — ele a marcaria `failed`
+        // com o envio no ar. Se o envio não sair, `devolverAFila` repõe o motivo.
+        `with travada as (
+           update messages m set metadata = m.metadata - 'queued_reason'
+           where m.id = $1 and m.organization_id = $2 and m.status = 'queued'
+             and m.external_id is null and m.metadata->>'queued_reason' is not null
+           returning m.id, m.organization_id, m.channel_session_id, m.contact_id, m.conversation_id, m.metadata
+         )
+         select s.metadata, c.phone_number, public.fn_org_operante(m.organization_id) as operante,
+                v.status as conversation_status, m.metadata as message_metadata
+         from travada m
          join channel_sessions s on s.id = m.channel_session_id and s.organization_id = m.organization_id
          join contacts c on c.id = m.contact_id and c.organization_id = m.organization_id
-         where m.id = $1 and m.organization_id = $2 and m.status = 'queued'`,
+         join conversations v on v.id = m.conversation_id and v.organization_id = m.organization_id`,
         [m.id, m.organization_id],
       );
       // ABORT DURANTE a espera de elegibilidade (#2823): a releitura terminou e
@@ -481,9 +742,26 @@ export async function redriveQueued(
       // mesma "para entre itens", no ponto em que o item ainda é barato de
       // recusar. Sem esta linha o `fetch` de baixo rodava com o processo já de
       // saída, e o lote continuaria até o fim.
-      if (signal?.aborted) break;
+      travou = acesso.length > 0;
+      if (signal?.aborted) {
+        if (travou) await devolverAFila(pool, m, log);
+        break;
+      }
       const atual = acesso[0];
       if (!atual) continue;
+      if (
+        ehMensagemInstitucional(atual.message_metadata) &&
+        conversaEncerradaParaEnvioInstitucional(atual.conversation_status)
+      ) {
+        await pool.query(
+          `update messages set status = 'failed', error_code = 'conversation_closed',
+             error_message = 'Envio institucional bloqueado: a conversa foi encerrada.'
+           where id = $1 and organization_id = $2 and status = 'queued'`,
+          [m.id, m.organization_id],
+        );
+        log.info('watchdog: reenvio institucional bloqueado — conversa encerrada', { message_id: m.id });
+        continue;
+      }
       // Organização parada não fala: o resgate direto ao WAHA não pode ser a
       // porta dos fundos da suspensão. Mesmo desfecho que a suspensão grava.
       if (atual.operante !== true) {
@@ -510,7 +788,11 @@ export async function redriveQueued(
         log.info('watchdog: reenvio bloqueado — canal pausado', { message_id: m.id });
         continue;
       }
-      if (preGoLiveAtivo(atual.metadata) && !numeroPodeTestar(atual.phone_number ?? '', lerNumerosDeTeste(atual.metadata))) {
+      // A lista vale para o destino do reenvio (`chatId`), não só para o principal.
+      const telefoneConferido = ultimoRecebido
+        ? telefoneDoDestino(ultimoRecebido, { phoneNumber: atual.phone_number, waLid: m.wa_lid })
+        : atual.phone_number;
+      if (preGoLiveAtivo(atual.metadata) && !numeroPodeTestar(telefoneConferido ?? '', lerNumerosDeTeste(atual.metadata))) {
         await pool.query(
           `update messages set status = 'failed', error_code = 'pre_go_live',
              error_message = 'Envio automático bloqueado pelo modo de teste do canal.'
@@ -520,17 +802,24 @@ export async function redriveQueued(
         log.info('watchdog: reenvio bloqueado pelo modo de teste', { message_id: m.id });
         continue;
       }
+      chamouProvedor = true;
       const res = await fetch(`${cfg.wahaBaseUrl}/api/sendText`, {
         method: 'POST',
         headers: { 'X-Api-Key': cfg.wahaApiKey, 'Content-Type': 'application/json' },
         body: JSON.stringify({ session: m.waha_session_name, chatId, text: m.body }),
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(cfg.redriveTimeoutMs ?? 15_000),
       });
       if (!res.ok) {
-        log.warn('watchdog: redrive falhou no WAHA — mantida queued para o próximo tick', {
-          message_id: m.id,
-          status_code: res.status,
-        });
+        // 502/504: o gateway pode ter repassado o pedido ao WAHA e perdido a
+        // resposta. Ambíguo, então não volta à fila (#6722).
+        const ambiguo = res.status === 502 || res.status === 504;
+        log.warn(
+          ambiguo
+            ? 'watchdog: redrive sem resposta do WAHA — pode ter saído, fica para a Central'
+            : 'watchdog: redrive falhou no WAHA — mantida queued para o próximo tick',
+          { message_id: m.id, status_code: res.status },
+        );
+        if (!ambiguo) await devolverAFila(pool, m, log);
         continue;
       }
       jaSaiu = true;
@@ -566,11 +855,20 @@ export async function redriveQueued(
           message_id: m.id,
           error: erro,
         });
+      } else if (chamouProvedor && !pedidoNaoChegou(err)) {
+        // Timeout ou reset depois de conectar: o WAHA pode ter recebido. Sem
+        // motivo a linha não volta ao vigia; o `recover-stuck-messages` a leva à
+        // Central (#6722).
+        log.warn('watchdog: redrive sem resposta do WAHA — pode ter saído, fica para a Central', {
+          message_id: m.id,
+          error: erro,
+        });
       } else {
         log.warn('watchdog: redrive com erro transiente — mantida queued', {
           message_id: m.id,
           error: erro,
         });
+        if (travou) await devolverAFila(pool, m, log);
       }
     }
     // Espaçamento anti-rajada entre reenvios. ABORTÁVEL (#2823): dormir o

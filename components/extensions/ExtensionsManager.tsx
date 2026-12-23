@@ -12,6 +12,8 @@ import { useIdioma } from "@/lib/i18n/IdiomaProvider";
 import { randomId } from "@/lib/random-id";
 import { ehTrocaParaVersaoMenor } from "@/lib/extensions/versao";
 import type { CatalogEntry, ExtensionConfiguration } from "@/lib/extensions/manifest";
+import type { ExtensionPermission } from "@/lib/extensions/capacidades";
+import type { PermissaoDeArea } from "@/lib/extensions/portas-legiveis";
 import type {
   ExtensionListView,
   ExtensionOperationView,
@@ -601,16 +603,142 @@ export function ExtensionsManager({
     [runMutation, staleInstallation, t],
   );
 
+  /**
+   * O interruptor do módulo `connected`. A chave do alvo leva o sentido: ligar e desligar sobre a mesma
+   * revisão são intenções diferentes, e o banco recusa o mesmo recibo com outro corpo.
+   */
+  const switchInstallation = useCallback(
+    async (extension: InstalledExtensionView, disabled: boolean) => {
+      const result = await runMutation({
+        kind: "switch",
+        label: `${extension.publisher}/${extension.name}@${extension.version}`,
+        targetKey: `switch:${extension.id}:${extension.installation_revision}:${disabled ? "off" : "on"}`,
+        request: (idempotencyKey) =>
+          requestExtensionApi(`/api/v1/extensions/${encodeURIComponent(extension.id)}/switch`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "Idempotency-Key": idempotencyKey,
+            },
+            body: JSON.stringify({
+              expected_installation_revision: extension.installation_revision,
+              disabled,
+            }),
+          }),
+      });
+      if (!result.ok) {
+        if (!(await staleInstallation(result.error)) && !result.uncertain) {
+          toast.error(t(result.error.message));
+        }
+        return;
+      }
+      toast.success(
+        disabled
+          ? t("Módulo desligado nesta instalação.")
+          : t("Módulo ligado de novo nesta instalação."),
+      );
+    },
+    [runMutation, staleInstallation, t],
+  );
+
+  /**
+   * Gera (ou gira) o segredo do módulo `connected` e devolve o texto em claro para a tela mostrá-lo
+   * UMA vez. Fica fora de `runMutation` de propósito (emenda 3): não há recibo nem `Idempotency-Key`,
+   * porque um recibo guardado no navegador ou no banco reproduziria o segredo. O botão fica
+   * desabilitado enquanto o pedido está em curso (o estado `girando` do cartão); repetir o pedido
+   * gera OUTRO segredo. O valor volta por aqui e não é guardado em nenhum estado deste gestor.
+   */
+  const rotateSecret = useCallback(
+    async (extension: InstalledExtensionView): Promise<string | null> => {
+      if (!snapshotFresh) {
+        toast.error(t("Atualize o estado das extensões antes de enviar um novo pedido."));
+        return null;
+      }
+      const result = await requestExtensionApi<{ secret: string; rotated_at: string }>(
+        `/api/v1/extensions/${encodeURIComponent(extension.id)}/segredo`,
+        { method: "POST" },
+      );
+      if (!result.ok) {
+        if (!(await staleInstallation(result.error))) toast.error(t(result.error.message));
+        return null;
+      }
+      // O estado "sem segredo" some do cartão depois do primeiro segredo.
+      void carregar(true);
+      return result.data.secret;
+    },
+    [carregar, snapshotFresh, staleInstallation, t],
+  );
+
+  /**
+   * Grava as áreas que a organização consente ao módulo `connected`. Fora de `runMutation` de propósito:
+   * a função do banco não tem livro de operações, e quem protege a repetição é a revisão esperada (o
+   * mesmo pedido repetido depois de aplicado recusa com `extension_revision_conflict`). Sucesso e erro
+   * saem por aviso, porque a recarga muda a revisão e o card remonta, e uma frase local se perderia.
+   */
+  const saveConsent = useCallback(
+    async (extension: InstalledExtensionView, areas: PermissaoDeArea[]): Promise<boolean> => {
+      if (!snapshotFresh) {
+        toast.error(t("Atualize o estado das extensões antes de enviar um novo pedido."));
+        return false;
+      }
+      const result = await requestExtensionApi<unknown>(
+        `/api/v1/extensions/${encodeURIComponent(extension.id)}/consentimento`,
+        {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            [EXPECTED_ORGANIZATION_HEADER]: organizationId,
+          },
+          body: JSON.stringify({ expected_revision: extension.revision, areas }),
+        },
+      );
+      if (!result.ok) {
+        if (result.error.code === "extension_context_changed") {
+          invalidateContext(result.error.message);
+          return false;
+        }
+        if (result.status === 409 && result.error.code === "extension_revision_conflict") {
+          await carregar(true);
+          toast.error(
+            t(
+              "Outra pessoa alterou esta extensão. Recarregamos o valor atual; revise antes de salvar novamente.",
+            ),
+          );
+          return false;
+        }
+        if (result.error.code === "extension_removed") {
+          await carregar(true);
+        }
+        if (result.uncertain) {
+          // Sem resposta: pode ter gravado. Recarregar mostra o que ficou valendo.
+          await carregar(true);
+        }
+        toast.error(t(result.error.message));
+        return false;
+      }
+      await carregar(true);
+      toast.success(t("Áreas do módulo salvas."));
+      return true;
+    },
+    [carregar, invalidateContext, organizationId, snapshotFresh, t],
+  );
+
   const configure = useCallback(
     async (
       extension: InstalledExtensionView,
       enabled: boolean,
       configuration: ExtensionConfiguration,
+      // O ACEITE (#3076). Só viaja quando o dono da organização autoriza; ausente = nenhuma
+      // concessão nova, e o servidor preserva a que já existe.
+      acceptPermissionList?: ExtensionPermission[],
     ): Promise<{ ok: boolean; message: string }> => {
       const payload = {
         expected_revision: extension.revision,
         enabled,
         configuration,
+        ...(acceptPermissionList === undefined
+          ? {}
+          : { accept_permissions: acceptPermissionList }),
       };
       const targetKey = `configure:${extension.id}:${JSON.stringify(payload)}`;
       const result = await runMutation({
@@ -1060,13 +1188,25 @@ export function ExtensionsManager({
                         const { message } = await configure(alvo, enabled, configuration);
                         setConfigFeedback((atual) => ({ ...atual, [alvo.id]: message }));
                       }}
+                      onAccept={async (alvo, permissions = alvo.pending_permissions) => {
+                        setConfigFeedback(({ [alvo.id]: _, ...resto }) => resto);
+                        // O conjunto INTEIRO — o que já valia mais o que falta. O pedido substitui
+                        // o aceite anterior; mandar só a pendência apagaria a concessão antiga.
+                        const { message } = await configure(alvo, alvo.enabled, alvo.configuration, [
+                          ...alvo.accepted_permissions,
+                          ...permissions,
+                        ]);
+                        setConfigFeedback((atual) => ({ ...atual, [alvo.id]: message }));
+                      }}
                       canInstall={data.can_install}
                       platformBusyAction={
                         ocupado(`revert:${extension.id}:${extension.installation_revision}`)
                           ? "revert"
                           : ocupado(`removal:${extension.id}:${extension.installation_revision}`)
                             ? "remove"
-                            : null
+                            : emVoo.some((alvo) => alvo.startsWith(`switch:${extension.id}:`))
+                              ? "switch"
+                              : null
                       }
                       preparationInProgress={preparando(
                         extension.catalog_id,
@@ -1076,6 +1216,9 @@ export function ExtensionsManager({
                       platformBlockedReason={data.can_install ? mutationBlockedReason : undefined}
                       onRevert={(alvo) => changeInstallation(alvo, "revert")}
                       onRemove={(alvo) => changeInstallation(alvo, "remove")}
+                      onSwitch={switchInstallation}
+                      onRotateSecret={rotateSecret}
+                      onConsent={saveConsent}
                     />
                   ))}
                 </div>
@@ -1227,5 +1370,7 @@ function tituloDoPedido(kind: PendingReceipt["kind"], t: (texto: string) => stri
       return t("Configuração");
     case "module_install":
       return t("Instalação de módulo");
+    case "switch":
+      return t("Interruptor do módulo");
   }
 }

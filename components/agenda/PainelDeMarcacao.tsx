@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { DURACAO_MAXIMA_MIN, DURACAO_MINIMA_MIN, duracaoEscolhidaValida } from "@/lib/agenda/duracao-escolhida";
 import { dataDeParede, instanteDe } from "@/lib/agenda/fuso";
+import { formatarDesdeDaConexao } from "@/lib/agenda/rotulo-de-defasagem";
 import { ApiError } from "@/lib/api/types";
 import { CaretLeft, CaretRight, CheckCircle, Clock, MapPin, Warning } from "@/lib/ui/icons";
 import { cn } from "@/lib/utils";
@@ -192,8 +193,8 @@ export function PainelDeMarcacao({
    * distinguir "carregando" de "este mês acabou" — ver a abertura, abaixo.
    */
   mesCarregado?: Date | null;
-  /** Agenda conectada que parou de atualizar: o horário fica bloqueado, e a tela diz desde quando. */
-  fontesDefasadas?: Array<{ nome?: string; desde?: string }>;
+  /** Agenda conectada que parou de atualizar: o horário fica bloqueado, e a tela diz qual e desde quando (`desde` em ISO ou `null`). */
+  fontesDefasadas?: Array<{ nome: string; desde: string | null }>;
   /**
    * Quem vai ser atendido, e se ele aceita receber mensagem.
    *
@@ -937,7 +938,7 @@ export function PainelDeMarcacao({
               )}
             >
               {duracaoOk
-                ? t("O padrão é a duração do serviço. Mude se este atendimento precisar de mais ou menos tempo.")
+                ? t("O padrão é a duração do serviço — ou, ao remarcar, o comprimento que o bloco já tem. Mude se este atendimento precisar de mais ou menos tempo.")
                 : t("Escolha uma duração entre 5 e 1440 minutos.")}
             </p>
           </div>
@@ -1065,7 +1066,7 @@ export function PainelDeMarcacao({
           </div>
         )}
 
-        {googleCoberturaParcial && <p role="status" className="mb-2 text-xs text-warning">{t("Ocupação do Google ainda não verificada neste período.")}</p>}
+        {googleCoberturaParcial && <p role="status" className="mb-2 text-xs text-warning">{t("Ocupação da agenda externa ainda não verificada neste período.")}</p>}
         {fusoSuposto && (
           <p data-testid="fuso-suposto" className="mb-2 text-[11px] leading-4 text-text-subtle">
             {t("Estamos supondo o fuso")} <span className="font-mono">{(fuso ?? "").replace("_", " ")}</span> {t("— ninguém escolheu ainda. O agente oferece horário usando ele.")}
@@ -1078,8 +1079,16 @@ export function PainelDeMarcacao({
           // bloquear em silêncio — faz a pessoa achar que a agenda está errada.
           <p data-testid="fontes-defasadas" className="mb-2 text-[11px] leading-4 text-warning">
             {fontesDefasadas.length === 1
-              ? `A agenda conectada ${fontesDefasadas[0]?.nome ?? ""} não atualiza desde ${fontesDefasadas[0]?.desde ?? "algum tempo"}. Os horários dela seguem bloqueados por precaução.`
-              : `${fontesDefasadas.length} agendas conectadas não estão atualizando. Os horários delas seguem bloqueados por precaução.`}
+              ? t(
+                  "A agenda conectada {nome} não atualiza desde {desde}. Os horários dela seguem bloqueados por precaução.",
+                )
+                  .replace("{nome}", () => fontesDefasadas[0]?.nome ?? "Google")
+                  .replace("{desde}", () =>
+                    formatarDesdeDaConexao(fontesDefasadas[0]?.desde ?? null, agora, localeDaData, t, fuso),
+                  )
+              : t(
+                  "{n} agendas conectadas não estão atualizando. Os horários delas seguem bloqueados por precaução.",
+                ).replace("{n}", () => String(fontesDefasadas.length))}
           </p>
         )}
 
@@ -1134,7 +1143,7 @@ export function PainelDeMarcacao({
                   soEncaixe && !escolhido && "text-text hover:bg-accent-soft",
                   escolhido && "bg-accent font-semibold text-accent-foreground",
                   !clicavel && "cursor-default text-text-subtle",
-                  isSameDay(d, agora) && !escolhido && "ring-1 ring-inset ring-border-strong",
+                  isSameDay(d, agora) && !escolhido && "ring-1 ring-inset ring-border-control",
                 )}
               >
                 {format(d, "d")}

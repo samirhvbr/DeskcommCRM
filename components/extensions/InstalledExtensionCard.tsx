@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import type { ExtensionPermission } from "@/lib/extensions/capacidades";
 
 import {
   AlertDialog,
@@ -16,6 +17,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
   Select,
@@ -25,7 +27,10 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { toast } from "sonner";
+
 import { useT } from "@/hooks/i18n/useT";
+import { copyToClipboard } from "@/lib/clipboard";
 import { useIdioma } from "@/lib/i18n/IdiomaProvider";
 import { configuracaoAoSalvar } from "@/lib/extensions/configuracao-da-tela";
 import {
@@ -33,11 +38,13 @@ import {
   type ExtensionConfiguration,
   type ExtensionManifest,
 } from "@/lib/extensions/manifest";
-import { portasLegiveis } from "@/lib/extensions/portas-legiveis";
+import { portasLegiveis, type PermissaoDeArea } from "@/lib/extensions/portas-legiveis";
+import type { LayoutDeExtensao } from "@/lib/extensions/layout";
 import type { PaletaDeTema } from "@/lib/extensions/tema";
 import type { InstalledExtensionView } from "@/lib/extensions/view";
 import { BookOpen, CircleNotch, Lightbulb, ListChecks } from "@/lib/ui/icons";
 
+import { ConsentimentoPorArea } from "./ConsentimentoPorArea";
 import { deixamDeVer, organizacoesAtivas } from "./frases-de-versao";
 
 const ICONS: Record<ExtensionManifest["display"]["icon"], typeof ListChecks> = {
@@ -66,6 +73,14 @@ function rotuloDaPaleta(paleta: PaletaDeTema, t: (chave: string) => string): str
   }
 }
 
+/** O nome de cada disposição de layout na tela (#5977). Literal em `t()` pelo mesmo motivo. */
+function rotuloDoLayout(layout: LayoutDeExtensao, t: (chave: string) => string): string {
+  switch (layout) {
+    case "inbox-em-trilho":
+      return t("Inbox em trilho");
+  }
+}
+
 export function InstalledExtensionCard({
   extension,
   canManage,
@@ -75,12 +90,16 @@ export function InstalledExtensionCard({
   busy,
   feedback,
   onConfigure,
+  onAccept,
   canInstall = false,
   platformBusyAction = null,
   preparationInProgress = false,
   platformBlockedReason,
   onRevert,
   onRemove,
+  onSwitch,
+  onRotateSecret,
+  onConsent,
 }: {
   extension: InstalledExtensionView;
   canManage: boolean;
@@ -99,15 +118,30 @@ export function InstalledExtensionCard({
     enabled: boolean,
     configuration: ExtensionConfiguration,
   ) => Promise<void>;
+  /**
+   * O ato de ACEITAR as permissões de efeito pendentes (#3076). Separado de `onConfigure` porque
+   * é outro consentimento: salvar densidade não é conceder envio; e a tela precisa de um botão
+   * que diga "Autorizar", não um "Salvar" que carregue a concessão de carona.
+   */
+  onAccept: (extension: InstalledExtensionView, permissions?: readonly ExtensionPermission[]) => Promise<void>;
   /** Quem administra a instalação: vê o bloco "Em todas as organizações". */
   canInstall?: boolean;
   /** Qual ação de plataforma está em curso, para o indicador ficar no botão certo. */
-  platformBusyAction?: "revert" | "remove" | null;
+  platformBusyAction?: "revert" | "remove" | "switch" | null;
   /** Há preparação de instalação ou atualização desta identidade: o banco recusa desfazer e remover. */
   preparationInProgress?: boolean;
   platformBlockedReason?: string;
   onRevert?: (extension: InstalledExtensionView) => Promise<void>;
   onRemove?: (extension: InstalledExtensionView) => Promise<void>;
+  /** O interruptor do módulo `connected`: `disabled` é o sentido pedido (true = desligar). */
+  onSwitch?: (extension: InstalledExtensionView, disabled: boolean) => Promise<void>;
+  /**
+   * Gera (ou gira) o segredo do módulo `connected`. Devolve o segredo em claro, que a tela mostra UMA
+   * vez, ou `null` quando o pedido falhou (a mensagem já foi dada por quem chama).
+   */
+  onRotateSecret?: (extension: InstalledExtensionView) => Promise<string | null>;
+  /** Grava as áreas consentidas do módulo `connected`; `true` quando salvou (a mensagem é de quem chama). */
+  onConsent?: (extension: InstalledExtensionView, areas: PermissaoDeArea[]) => Promise<boolean>;
 }) {
   const t = useT();
   const locale = useIdioma();
@@ -130,13 +164,25 @@ export function InstalledExtensionCard({
       ? paletaOferecida
       : null;
   const [theme, setTheme] = useState<PaletaDeTema | null>(paletaEfetiva);
+  const layoutOferecido = extension.layout_offered;
+  /**
+   * A disposição que está VALENDO: só quando a gravada é a que o manifesto
+   * declara — a igualdade que `layoutAplicavel` exige. Disposição gravada de
+   * outra versão aparece como "Nenhuma" e continua guardada até a pessoa mexer.
+   */
+  const layoutEfetivo =
+    layoutOferecido !== null && extension.configuration.layout === layoutOferecido
+      ? layoutOferecido
+      : null;
+  const [layout, setLayout] = useState<LayoutDeExtensao | null>(layoutEfetivo);
   const changed =
     enabled !== extension.enabled ||
     density !== extension.configuration.density ||
     showDescription !== extension.configuration.show_description ||
     // Só conta como mudança quando a tela EDITA o tema: extensão sem tema no manifesto
     // não tem campo, e o que está gravado não pode virar "alteração pendente".
-    (paletaOferecida !== null && theme !== paletaEfetiva);
+    (paletaOferecida !== null && theme !== paletaEfetiva) ||
+    (layoutOferecido !== null && layout !== layoutEfetivo);
 
   async function save() {
     // O merge é a regra do cartão (issue #3792): o corpo do PUT leva o que está gravado
@@ -152,8 +198,10 @@ export function InstalledExtensionCard({
           show_description: showDescription,
           // Campo intocado não vira escrita: `undefined` é "não editei".
           theme: theme === paletaEfetiva ? undefined : { escolha: theme },
+          layout: layout === layoutEfetivo ? undefined : { escolha: layout },
         },
         paletaOferecida,
+        layoutOferecido,
       ),
     );
   }
@@ -203,6 +251,26 @@ export function InstalledExtensionCard({
       </p>
     ) : null;
 
+  // A concessão pendente, NOMEADA (não o código `turn.handoff`): montada aqui, e não num
+  // `.replace()` dentro do JSX, porque a guarda de espanhol lê aquele shape como texto cru.
+  const pedidoPendente = portasLegiveis(extension.pending_permissions, t);
+  // O interruptor (spec 33, D8): só o módulo `connected` o tem. A F1 guarda e mostra o estado; quem o
+  // lê para negar acesso é a F2/F4. Visível a quem usa o módulo, e não só a quem administra.
+  const desligadoAqui =
+    extension.profile === "connected" && extension.disabled_at ? (
+      <div
+        className="mt-4 rounded-md border border-info/30 bg-info-bg p-3 text-sm"
+        data-testid={`extension-switch-off-${extension.id}`}
+      >
+        <p className="font-medium">{t("Desligado nesta instalação")}</p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          {t(
+            "O responsável pela instalação desligou este módulo em {data}. Ele continua instalado e pode ser ligado de novo.",
+          ).replace("{data}", formatDate(extension.disabled_at))}
+        </p>
+      </div>
+    ) : null;
+
   // Rótulos em t() literal: passados por variável, escapavam do gate de espanhol.
   const status = !extension.compatible
     ? { label: t("Incompatível"), variant: "error" as const }
@@ -246,7 +314,66 @@ export function InstalledExtensionCard({
         </div>
       </dl>
 
+      {/*
+        O ACEITE EXPLÍCITO (#3076). O bloco só existe quando a versão vigente pede um efeito que a
+        organização ainda não aceitou — e a frase é a mesma que a doutrina exige: sem este "sim",
+        a extensão NÃO responde ao cliente nem passa a conversa a uma pessoa, mesmo ativa.
+        `portasLegiveis` descreve a concessão pendente; o botão manda o conjunto INTEIRO
+        (aceito + pendente), porque o pedido substitui o anterior em vez de somar.
+        A frase é "o que ela pede" e não "esta extensão quer X" porque `portasLegiveis` devolve
+        orações na terceira pessoa ("Passa a conversa para uma pessoa"): encaixá-las depois de
+        "quer" produzia "quer passa a conversa" no texto que decide o aceite.
+      */}
+      {extension.permissions.includes("turn.context") && !extension.accepted_permissions.includes("turn.context") ? (
+        <div className="mt-4 rounded-md border p-3 text-sm">
+          <p className="font-medium">{t("Contexto opcional desta conversa")}</p>
+          <p className="mt-1 text-muted-foreground">{t("Sem esta autorização, a coleta usa apenas as respostas atuais do cliente.")}</p>
+          {canManage ? <Button variant="outline" size="sm" className="mt-3"
+            disabled={busy || actionsDisabled}
+            onClick={() => void onAccept(extension, ["turn.context"])}>
+            {t("Autorizar contexto desta conversa")}
+          </Button> : null}
+        </div>
+      ) : null}
+      {extension.pending_permissions.length > 0 ? (
+        <div
+          className="mt-4 rounded-md border border-warning/40 bg-warning-bg p-3 text-sm"
+          data-testid={`extension-pending-permissions-${extension.id}`}
+        >
+          <p className="font-medium">{t("Falta o seu aceite")}</p>
+          <p className="mt-1 text-muted-foreground">
+            {t("O que ela pede:")} {pedidoPendente}
+          </p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            {t("Enquanto você não aceitar, ela não responde ao cliente.")}
+          </p>
+          {canManage ? (
+            <Button
+              variant="outline"
+              size="sm"
+              className="mt-3"
+              data-testid={`extension-accept-permissions-${extension.id}`}
+              disabled={busy || actionsDisabled}
+              onClick={() => void onAccept(extension, extension.pending_permissions)}
+            >
+              {t("Autorizar")}
+            </Button>
+          ) : (
+            <p className="mt-2 text-xs text-muted-foreground">
+              {t("Peça a um administrador da organização para autorizar.")}
+            </p>
+          )}
+          {feedback ? (
+            <p role="status" className="mt-2 text-xs text-muted-foreground">
+              {feedback}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
       {deactivatedByRemoval}
+
+      {desligadoAqui}
 
       {canInstall ? (
         <h3 className="mt-4 text-sm font-semibold">{t("Nesta organização")}</h3>
@@ -309,71 +436,108 @@ export function InstalledExtensionCard({
               onCheckedChange={setEnabled}
             />
           </div>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-2">
-              <Label htmlFor={`density-${extension.id}`}>{t("Densidade dos cards")}</Label>
-              <Select
-                value={density}
-                disabled={actionsDisabled}
-                onValueChange={(value) => setDensity(value as ExtensionConfiguration["density"])}
-              >
-                <SelectTrigger
-                  id={`density-${extension.id}`}
-                  data-testid={`extension-density-${extension.id}`}
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="comfortable">{t("Confortável")}</SelectItem>
-                  <SelectItem value="compact">{t("Compacta")}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="flex items-center justify-between gap-4 rounded-md border border-border p-3">
-              <Label htmlFor={`description-${extension.id}`} className="leading-snug">
-                {t("Mostrar descrição nos cards")}
-              </Label>
-              <Switch
-                id={`description-${extension.id}`}
-                data-testid={`extension-description-${extension.id}`}
-                checked={showDescription}
-                disabled={actionsDisabled}
-                onCheckedChange={setShowDescription}
-              />
-            </div>
-            {paletaOferecida !== null ? (
-              // A paleta vem do MANIFESTO desta versão (`theme_palette`), não de uma
-              // lista fixa: o gancho só aplica a paleta que o pacote declarou
-              // (`temaAplicavel`), então oferecer outra seria prometer o que o host
-              // recusa. Extensão sem `contributions.theme` não recebe o campo.
-              <div className="space-y-2 sm:col-span-2">
-                <Label htmlFor={`theme-${extension.id}`}>{t("Paleta da extensão")}</Label>
+          {/* Densidade, descrição e paleta desenham os cartões de uma extensão declarativa. O módulo
+              conectado não desenha nada pela tela do CRM e fica só com a ativação (#5079). */}
+          {extension.profile !== "connected" ? (
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor={`density-${extension.id}`}>{t("Densidade dos cards")}</Label>
                 <Select
-                  value={theme ?? "none"}
+                  value={density}
                   disabled={actionsDisabled}
-                  onValueChange={(value) =>
-                    setTheme(value === "none" ? null : (value as PaletaDeTema))
-                  }
+                  onValueChange={(value) => setDensity(value as ExtensionConfiguration["density"])}
                 >
                   <SelectTrigger
-                    id={`theme-${extension.id}`}
-                    data-testid={`extension-theme-${extension.id}`}
+                    id={`density-${extension.id}`}
+                    data-testid={`extension-density-${extension.id}`}
                   >
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="none">{t("Nenhuma (padrão do produto)")}</SelectItem>
-                    <SelectItem value={paletaOferecida} data-testid={`extension-theme-${extension.id}-${paletaOferecida}`}>
-                      {rotuloDaPaleta(paletaOferecida, t)}
-                    </SelectItem>
+                    <SelectItem value="comfortable">{t("Confortável")}</SelectItem>
+                    <SelectItem value="compact">{t("Compacta")}</SelectItem>
                   </SelectContent>
                 </Select>
-                <p className="text-xs text-muted-foreground">
-                  {t("Pinta o produto com as cores desta extensão, só nesta organização.")}
-                </p>
               </div>
-            ) : null}
-          </div>
+              <div className="flex items-center justify-between gap-4 rounded-md border border-border p-3">
+                <Label htmlFor={`description-${extension.id}`} className="leading-snug">
+                  {t("Mostrar descrição nos cards")}
+                </Label>
+                <Switch
+                  id={`description-${extension.id}`}
+                  data-testid={`extension-description-${extension.id}`}
+                  checked={showDescription}
+                  disabled={actionsDisabled}
+                  onCheckedChange={setShowDescription}
+                />
+              </div>
+              {paletaOferecida !== null ? (
+                // A paleta vem do MANIFESTO desta versão (`theme_palette`), não de uma
+                // lista fixa: o gancho só aplica a paleta que o pacote declarou
+                // (`temaAplicavel`), então oferecer outra seria prometer o que o host
+                // recusa. Extensão sem `contributions.theme` não recebe o campo.
+                <div className="space-y-2 sm:col-span-2">
+                  <Label htmlFor={`theme-${extension.id}`}>{t("Paleta da extensão")}</Label>
+                  <Select
+                    value={theme ?? "none"}
+                    disabled={actionsDisabled}
+                    onValueChange={(value) =>
+                      setTheme(value === "none" ? null : (value as PaletaDeTema))
+                    }
+                  >
+                    <SelectTrigger
+                      id={`theme-${extension.id}`}
+                      data-testid={`extension-theme-${extension.id}`}
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">{t("Nenhuma (padrão do produto)")}</SelectItem>
+                      <SelectItem value={paletaOferecida} data-testid={`extension-theme-${extension.id}-${paletaOferecida}`}>
+                        {rotuloDaPaleta(paletaOferecida, t)}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <p className="text-xs text-muted-foreground">
+                    {t("Pinta o produto com as cores desta extensão, só nesta organização.")}
+                  </p>
+                </div>
+              ) : null}
+              {layoutOferecido !== null ? (
+                // A disposição vem do MANIFESTO desta versão (`layout_offered`),
+                // como a paleta: oferecer outra seria prometer o que o host recusa.
+                <div className="space-y-2 sm:col-span-2">
+                  <Label htmlFor={`layout-${extension.id}`}>{t("Disposição da extensão")}</Label>
+                  <Select
+                    value={layout ?? "none"}
+                    disabled={actionsDisabled}
+                    onValueChange={(value) =>
+                      setLayout(value === "none" ? null : (value as LayoutDeExtensao))
+                    }
+                  >
+                    <SelectTrigger
+                      id={`layout-${extension.id}`}
+                      data-testid={`extension-layout-${extension.id}`}
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">{t("Nenhuma (padrão do produto)")}</SelectItem>
+                      <SelectItem
+                        value={layoutOferecido}
+                        data-testid={`extension-layout-${extension.id}-${layoutOferecido}`}
+                      >
+                        {rotuloDoLayout(layoutOferecido, t)}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <p className="text-xs text-muted-foreground">
+                    {t("Muda a disposição desta tela, sem trocar as cores.")}
+                  </p>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
           {feedback ? (
             <p role="status" className="text-xs text-muted-foreground">
               {feedback}
@@ -421,6 +585,20 @@ export function InstalledExtensionCard({
         </div>
       )}
 
+      {extension.profile === "connected" && extension.compatible ? (
+        <ConsentimentoPorArea
+          extension={extension}
+          canEdit={canManage && !supportMode}
+          blockedReason={
+            supportMode
+              ? t("Saia do acompanhamento para alterar o consentimento.")
+              : t("Só um administrador da organização pode alterar este consentimento.")
+          }
+          actionsDisabled={actionsDisabled}
+          onSave={onConsent}
+        />
+      ) : null}
+
       {canInstall && onRevert && onRemove ? (
         <PlatformBlock
           extension={extension}
@@ -431,6 +609,8 @@ export function InstalledExtensionCard({
           blockedReason={platformBlockedReason}
           onRevert={onRevert}
           onRemove={onRemove}
+          onSwitch={onSwitch}
+          onRotateSecret={onRotateSecret}
         />
       ) : null}
     </Card>
@@ -451,22 +631,31 @@ function PlatformBlock({
   blockedReason,
   onRevert,
   onRemove,
+  onSwitch,
+  onRotateSecret,
 }: {
   extension: InstalledExtensionView;
   title: string;
-  busyAction: "revert" | "remove" | null;
+  busyAction: "revert" | "remove" | "switch" | null;
   preparationInProgress: boolean;
   actionsDisabled: boolean;
   blockedReason?: string;
   onRevert: (extension: InstalledExtensionView) => Promise<void>;
   onRemove: (extension: InstalledExtensionView) => Promise<void>;
+  onSwitch?: (extension: InstalledExtensionView, disabled: boolean) => Promise<void>;
+  onRotateSecret?: (extension: InstalledExtensionView) => Promise<string | null>;
 }) {
   const t = useT();
-  const [dialog, setDialog] = useState<"revert" | "remove" | null>(null);
+  const [dialog, setDialog] = useState<"revert" | "remove" | "secret" | null>(null);
+  // O segredo em claro vive SÓ aqui, enquanto a caixa está aberta: fechar apaga o valor do estado.
+  const [segredo, setSegredo] = useState<string | null>(null);
+  const [girando, setGirando] = useState(false);
   const previous = extension.previous;
   const active = extension.active_organizations ?? 0;
   const busy = busyAction !== null;
   const blocked = busy || actionsDisabled || preparationInProgress;
+  const podeGirarSegredo = extension.profile === "connected" && Boolean(onRotateSecret);
+  const semSegredo = extension.secret_pending === true;
   // Um botão de confirmar desabilitado dentro de um diálogo modal fica mudo: o motivo que existe
   // fora dele some atrás do overlay, e quem opera só descobre desistindo. O diálogo carrega o seu.
   const motivoDoBloqueio = preparationInProgress
@@ -476,6 +665,24 @@ function PlatformBlock({
     : actionsDisabled
       ? (blockedReason ?? t("Atualize o estado das extensões antes de enviar um novo pedido."))
       : null;
+  async function gerarSegredo() {
+    if (!onRotateSecret || girando) return;
+    setGirando(true);
+    try {
+      const novo = await onRotateSecret(extension);
+      if (novo) setSegredo(novo);
+    } finally {
+      setGirando(false);
+    }
+  }
+
+  async function copiarSegredo() {
+    if (segredo === null) return;
+    // O helper também funciona em http://IP (self-host sem HTTPS), onde a API de cópia não existe.
+    if (await copyToClipboard(segredo)) toast.success(t("Segredo copiado."));
+    else toast.error(t("Não consegui copiar — selecione e copie o segredo manualmente."));
+  }
+
   return (
     <section
       className="mt-4 space-y-3 rounded-md border border-border bg-surface-elevated/40 p-3"
@@ -500,6 +707,30 @@ function PlatformBlock({
             {t("Desfazer a última troca (volta para {versao})").replace("{versao}", previous.version)}
           </Button>
         ) : null}
+        {extension.profile === "connected" && onSwitch ? (
+          <Button
+            variant="outline"
+            size="sm"
+            data-testid={`extension-switch-${extension.id}`}
+            disabled={blocked}
+            onClick={() => void onSwitch(extension, !extension.disabled_at)}
+          >
+            {busyAction === "switch" ? <CircleNotch className="animate-spin" aria-hidden /> : null}
+            {extension.disabled_at ? t("Ligar") : t("Desligar")}
+          </Button>
+        ) : null}
+        {podeGirarSegredo ? (
+          <Button
+            variant="outline"
+            size="sm"
+            data-testid={`extension-secret-${extension.id}`}
+            disabled={blocked || girando}
+            onClick={() => setDialog("secret")}
+          >
+            {girando ? <CircleNotch className="animate-spin" aria-hidden /> : null}
+            {semSegredo ? t("Gerar segredo") : t("Gerar novo segredo")}
+          </Button>
+        ) : null}
         <Button
           variant="outline"
           size="sm"
@@ -512,6 +743,11 @@ function PlatformBlock({
           {t("Remover da instalação")}
         </Button>
       </div>
+      {extension.profile === "connected" && onSwitch ? (
+        <p className="text-xs text-muted-foreground">
+          {t("Desligar não desinstala: o módulo continua instalado e pode ser ligado de novo.")}
+        </p>
+      ) : null}
       {previous && !previous.compatible ? (
         <p className="text-xs text-muted-foreground">
           {t("A versão {versao} não é compatível com esta versão do CRM.").replace(
@@ -528,6 +764,71 @@ function PlatformBlock({
         </p>
       ) : null}
       {blockedReason ? <p className="text-xs text-muted-foreground">{blockedReason}</p> : null}
+
+      <AlertDialog open={dialog === "secret"} onOpenChange={(open) => !open && setDialog(null)}>
+        <AlertDialogContent data-testid={`extension-secret-dialog-${extension.id}`}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {(semSegredo
+                ? t("Gerar um segredo para {titulo}?")
+                : t("Gerar um novo segredo para {titulo}?")
+              ).replace("{titulo}", title)}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {semSegredo
+                ? t("Esta instalação ainda não tem segredo. Ele aparece uma única vez, logo depois de gerado.")
+                : t(
+                    "O módulo atual deixará de funcionar até receber o novo segredo. Os acessos que ele tem agora são revogados.",
+                  )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("Cancelar")}</AlertDialogCancel>
+            <AlertDialogAction
+              data-testid={`extension-secret-confirm-${extension.id}`}
+              disabled={blocked || girando}
+              onClick={() => void gerarSegredo()}
+            >
+              {t("Gerar")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={segredo !== null} onOpenChange={(open) => !open && setSegredo(null)}>
+        <AlertDialogContent data-testid={`extension-secret-reveal-${extension.id}`}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("Segredo do módulo")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("Copie agora: este segredo não será mostrado de novo.")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="flex items-center gap-2">
+            <Input
+              readOnly
+              value={segredo ?? ""}
+              aria-label={t("Segredo do módulo")}
+              className="font-mono text-xs"
+              data-testid={`extension-secret-value-${extension.id}`}
+              onFocus={(event) => event.currentTarget.select()}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid={`extension-secret-copy-${extension.id}`}
+              onClick={() => void copiarSegredo()}
+            >
+              {t("Copiar")}
+            </Button>
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid={`extension-secret-close-${extension.id}`}>
+              {t("Fechar")}
+            </AlertDialogCancel>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog open={dialog === "revert"} onOpenChange={(open) => !open && setDialog(null)}>
         <AlertDialogContent data-testid={`extension-revert-dialog-${extension.id}`}>

@@ -1,7 +1,9 @@
 "use client";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, type Query } from "@tanstack/react-query";
 
+import { useConsultaDepoisDeMontar } from "@/hooks/ui/useDepoisDeMontar";
 import { apiClient } from "@/lib/api/client";
+import type { AgendamentoDaTela } from "@/lib/system/agendamento-contrato";
 import type { RuntimeIdentity, RuntimeConfirmation } from "@/lib/system/runtime-identity";
 import type { RodadaDoBanco } from "@/lib/system/update-run";
 
@@ -15,6 +17,13 @@ export interface SystemVersion {
   is_owner: boolean;
   latest_version?: string;
   official_latest_version?: string;
+  /**
+   * A release oficial mais nova JÁ SAIU, mas o host não a anuncia porque ainda
+   * não há imagem instalável dela (ausente ou incompleta) — #4955. É o estado em
+   * que a tela antes dizia "é a mais recente" com uma release mais nova impressa
+   * logo acima. `null`/ausente = não há preparo pendente.
+   */
+  pending_release_version?: string | null;
   update_available?: boolean;
   off_release?: boolean;
   /** O host não conseguiu comparar a versão instalada com a última publicada. */
@@ -48,6 +57,11 @@ export interface SystemVersion {
    * min). Fora dela é `false` — o campo se fecha sozinho.
    */
   just_updated?: boolean;
+  /**
+   * O agendamento de atualização em vigor (só no ramo do admin). `null` = nada
+   * agendado; ausente = resposta de servidor sem o recurso.
+   */
+  schedule?: AgendamentoDaTela | null;
   notes?: {
     /** Um por versão da faixa que tem aviso, do mais novo ao mais antigo. */
     requires_attention: Array<{ version: string; texto: string }>;
@@ -62,6 +76,11 @@ export interface SystemVersion {
     last_step: string | null;
     /** Quando o pedido foi registrado — a tela conta o tempo a partir daqui. */
     dispatched_at?: string;
+    /**
+     * Quando o agente vai executar o pedido que espera a janela de manutenção
+     * (#4334). Nulo/ausente = sem janela, o pedido roda no próximo ciclo.
+     */
+    scheduled_for?: string | null;
     /** Versão que estava instalada quando o run começou. */
     from_version: string;
     /** Versão que o run tentou instalar. */
@@ -94,10 +113,16 @@ export interface SystemVersion {
 /**
  * Estado da versão desta instalação. Fonte única do rodapé da sidebar e da
  * tela de atualização. Poll folgado (5 min) porque o agente do host só reporta
- * a cada 5 min — bater mais rápido não traria informação nova.
+ * a cada 5 min — bater mais rápido não traria informação nova. O rodapé busca
+ * antes de a página hidratar (ver `useConsultaDepoisDeMontar`).
  */
-export function useSystemVersion(opts?: { refetchInterval?: number }) {
-  return useQuery({
+export function useSystemVersion(opts?: {
+  refetchInterval?:
+    | number
+    | false
+    | ((query: Query<SystemVersion, Error, SystemVersion, readonly unknown[]>) => number | false | undefined);
+}) {
+  return useConsultaDepoisDeMontar(useQuery({
     queryKey: ["system-version"],
     queryFn: async () => {
       const res = await apiClient.get<{ data: SystemVersion }>("/api/v1/system/version");
@@ -105,5 +130,5 @@ export function useSystemVersion(opts?: { refetchInterval?: number }) {
     },
     staleTime: 60_000,
     refetchInterval: opts?.refetchInterval ?? 5 * 60_000,
-  });
+  }), true);
 }

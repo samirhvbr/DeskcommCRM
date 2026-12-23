@@ -10,11 +10,18 @@
 import { z } from "zod";
 
 import { normalizarTag, normalizarTags } from "@/lib/contacts/tag-normalizada";
+import { traduzir } from "@/lib/i18n/dicionario";
+import type { Idioma } from "@/lib/i18n/idiomas";
 import {
   MAXIMO_DE_ETIQUETAS_NO_FILTRO,
   MODOS_DE_ETIQUETA,
 } from "@/lib/inbox/marcador-da-conversa";
-import { isValidCpf, PAIS_PADRAO, type PerfilDoPais } from "@/lib/legal/perfil-do-pais";
+import {
+  camposDoFormularioDeContato,
+  isValidCpf,
+  PAIS_PADRAO,
+  type PerfilDoPais,
+} from "@/lib/legal/perfil-do-pais";
 
 export const PHONE_REGEX = /^\+\d{8,15}$/;
 
@@ -160,12 +167,21 @@ export type TelefoneExtraPatch = z.infer<typeof telefoneExtraPatchSchema>;
  * moeda em `lib/catalogo/moeda-da-org.ts`).
  */
 export function contactCreateSchemaDoPais(perfil: PerfilDoPais) {
+  const { usaUf } = camposDoFormularioDeContato(perfil);
   return contactCreateSchema.extend({
     cpf: z
       .string()
       .refine(perfil.documento.valida, perfil.documento.mensagemInvalido)
       .optional(),
     phone_number: telefoneDoPais(perfil),
+    // O `state` só é UF de duas letras onde o formulário usa UF. Nos demais
+    // perfis o campo é texto livre (província, distrito, região) ou nem
+    // aparece — duas letras deixariam de fora "Luanda" e "Benguela".
+    state: z
+      .string()
+      .max(usaUf ? 2 : 120, usaUf ? "UF com 2 letras (ex.: SP)" : undefined)
+      .optional()
+      .nullable(),
   });
 }
 
@@ -258,12 +274,22 @@ function normalizarTelefoneBR(valor: string): string {
  * do E.164 do perfil (sem o `+55`), em vez de escrito à mão: um exemplo
  * cravado envelhece calado no dia em que o perfil mudar.
  */
-export function mensagemDoTelefone(perfil: PerfilDoPais): string {
+export function mensagemDoTelefone(perfil: PerfilDoPais, idioma: Idioma = "pt-BR"): string {
+  // #4242, item 1: a frase é a MESMA nos dois lados (schema e API), e passa pelo
+  // dicionário para a interface de quem opera em espanhol não receber português.
   if (perfil.codigo !== PAIS_PADRAO) {
-    return `Telefone deve estar em formato E.164 (${perfil.telefoneExemplo})`;
+    return traduzir("Telefone deve estar em formato E.164 ({exemplo})", idioma).replace(
+      "{exemplo}",
+      perfil.telefoneExemplo,
+    );
   }
   const exemploNacional = perfil.telefoneExemplo.replace(/^\+55/, "");
-  return `Telefone deve ter DDD + número (ex.: ${exemploNacional}) ou o formato E.164 (${perfil.telefoneExemplo})`;
+  return traduzir(
+    "Telefone deve ter DDD + número (ex.: {exemplo}) ou o formato E.164 ({exemploE164})",
+    idioma,
+  )
+    .replace("{exemplo}", exemploNacional)
+    .replace("{exemploE164}", perfil.telefoneExemplo);
 }
 
 /**
@@ -274,12 +300,18 @@ export function mensagemDoTelefone(perfil: PerfilDoPais): string {
  * tem extra. A string vazia continua recusada, como sempre.
  */
 export function contactPatchSchemaDoPais(perfil: PerfilDoPais) {
+  const { usaUf } = camposDoFormularioDeContato(perfil);
   return contactPatchSchema.extend({
     cpf: z
       .string()
       .refine(perfil.documento.valida, perfil.documento.mensagemInvalido)
       .optional(),
     phone_number: telefoneDoPais(perfil).or(z.null()),
+    state: z
+      .string()
+      .max(usaUf ? 2 : 120, usaUf ? "UF com 2 letras (ex.: SP)" : undefined)
+      .optional()
+      .nullable(),
   });
 }
 
@@ -292,6 +324,7 @@ export const CONTACT_ORDER_BY = [
 ] as const;
 
 export const contactListQuerySchema = z.object({
+  ids: z.array(z.string().uuid()).max(100).optional(),
   search: z.string().optional(),
   // O filtro normaliza pelo MESMO caminho da escrita: `?tag=VIP` acha o que a
   // ficha gravou como "vip" (issue #1224).

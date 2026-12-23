@@ -55,6 +55,12 @@ const PARES: Array<{
     simbolo: "ApiDeConversaoGoogle",
   },
   {
+    tabela: "ad_conversion_dispatches",
+    coluna: "google_api",
+    arquivo: "lib/plataformas-de-anuncio/types.ts",
+    simbolo: "ApiDeConversaoGoogle",
+  },
+  {
     tabela: "extension_operations",
     coluna: "kind",
     // O recibo das extensões (0271). Quatro cópias no TypeScript viraram uma; um kind
@@ -164,6 +170,13 @@ const PARES: Array<{
     // lib/system/update-run.ts → RunStep
     arquivo: "lib/system/update-run.ts",
     simbolo: "RunStep",
+  },
+  {
+    tabela: "system_update_schedules",
+    coluna: "status",
+    // lib/system/agendamento-contrato.ts → StatusDoAgendamento
+    arquivo: "lib/system/agendamento-contrato.ts",
+    simbolo: "StatusDoAgendamento",
   },
   {
     tabela: "channel_sessions",

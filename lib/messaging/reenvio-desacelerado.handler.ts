@@ -44,7 +44,10 @@ import { ApiError } from "@/lib/api/types";
 import type { EventHandler, EventRow, HandlerResult } from "@/lib/event-log/dispatcher";
 import { logger } from "@/lib/logger";
 import { emitirFalhaDeEntrega } from "@/lib/messaging/falha-de-entrega";
+import { nomeOriginalDaMensagem } from "@/lib/messaging/media/nome-de-arquivo";
 import { isMediaPathOwnedBy } from "@/lib/messaging/media/upload-validation";
+import { mencoesDoReenvio } from "@/lib/grupos/mencao-no-envio";
+import { enviadaSemAssinatura } from "@/lib/messaging/assinatura";
 import type { SendMessageInput } from "@/lib/schemas";
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -108,6 +111,9 @@ export function esperaDoPedido(esperaMs: unknown): number {
 
 /** O que mandar de novo, lido da própria linha — ou `null` quando não dá para reconstruir. */
 function corpoDoReenvio(organizationId: string, m: LinhaDaMensagem): SendMessageInput | null {
+  // A mensagem que o atendente mandou sem assinatura (#6541) sai de novo sem
+  // ela: o handler assinaria a nova tentativa pela configuração da organização.
+  const semAssinatura = enviadaSemAssinatura(m.metadata) ? { sem_assinatura: true } : {};
   if (m.type === "text") {
     if (!m.body) return null;
     return {
@@ -115,6 +121,10 @@ function corpoDoReenvio(organizationId: string, m: LinhaDaMensagem): SendMessage
       type: "text",
       body: m.body,
       ...(m.reply_to_message_id ? { reply_to_message_id: m.reply_to_message_id } : {}),
+      // As pessoas marcadas no grupo (#5879): a mensagem sai de novo marcando
+      // as mesmas pessoas, e não com `@<número>` solto no texto.
+      ...mencoesDoReenvio(m.metadata),
+      ...semAssinatura,
     } as SendMessageInput;
   }
   // Mídia só da pasta desta conversa — a mesma regra do handler e do botão de
@@ -125,14 +135,19 @@ function corpoDoReenvio(organizationId: string, m: LinhaDaMensagem): SendMessage
     m.media_storage_path &&
     isMediaPathOwnedBy(m.media_storage_path, organizationId, m.conversation_id)
   ) {
+    // O nome que a pessoa deu ao arquivo (#4457), lido da própria linha: sem
+    // ele, o documento sairia com o nome do objeto no bucket (`out-<uuid>.pdf`).
+    const nome = nomeOriginalDaMensagem(m.metadata);
     return {
       conversation_id: m.conversation_id,
       type: m.type,
       media_storage_path: m.media_storage_path,
+      ...(nome ? { media_filename: nome } : {}),
       ...(m.media_mime ? { media_mime: m.media_mime } : {}),
       ...(m.media_size_bytes ? { media_size_bytes: m.media_size_bytes } : {}),
       ...(m.body ? { body: m.body } : {}),
       ...(m.reply_to_message_id ? { reply_to_message_id: m.reply_to_message_id } : {}),
+      ...semAssinatura,
     } as SendMessageInput;
   }
   return null;
@@ -314,6 +329,7 @@ export async function tratarReenvioDesacelerado(
         actor: ator,
         requestId: `reenvio-desacelerado:${m.id}:${tentativas + 1}`,
         internalMessageId: m.id,
+        linhaJaTravada: true,
       },
       corpo,
     );

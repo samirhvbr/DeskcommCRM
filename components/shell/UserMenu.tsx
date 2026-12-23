@@ -16,7 +16,9 @@ import { SeletorDeIdioma } from "@/components/shell/SeletorDeIdioma";
 import { useT } from "@/hooks/i18n/useT";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { SignOut, ShieldCheck } from "@/lib/ui/icons";
+import { useConviteDeInstalacao } from "@/lib/pwa/convite-de-instalacao";
+import { pedirInstalacao } from "@/lib/pwa/pedido-de-instalacao";
+import { DownloadSimple, SignOut, ShieldCheck } from "@/lib/ui/icons";
 
 function initials(name: string | null, email: string): string {
   if (name && name.trim()) {
@@ -25,17 +27,39 @@ function initials(name: string | null, email: string): string {
   return email.slice(0, 2).toUpperCase();
 }
 
-export function UserMenu() {
+export function UserMenu({ cedeAosRecados = false }: { cedeAosRecados?: boolean }) {
   const t = useT();
   const user = useUser();
   const { signOut } = useAuth();
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
+  const convite = useConviteDeInstalacao();
 
   return (
     <div className="flex items-center gap-2">
       <SeletorDeIdioma />
-      <ThemeToggle />
+      {/*
+        ABAIXO DE 360px O TEMA SAI DO TOPO, E ISSO É O QUE LIBERTA A BUSCA.
+
+        Medido (issue #5096): em 320px os quatro controles da direita (sino,
+        idioma, tema, avatar) somam 200px e a coluna da busca fica com 0px — o
+        botão Buscar passa por cima do seletor de organização. Tirar o tema
+        (44px + 8px de vão) é o menor corte possível que não mexe no que a
+        pessoa precisa para ser atendida: idioma fica (quem não lê a interface
+        precisa dele), navegação fica, avisos ficam.
+
+        Por que 359 e não `sm`: em 360px a conta fecha com o tema visível e a
+        issue manda preservar o desenho de 360 para cima. `max-[359px]` é o
+        único corte que deixa 360/375 pixel a pixel como estão. O tema continua
+        em `prefers-color-scheme` e a preferência salva vale; em 360px ou mais
+        o botão segue na tela.
+      */}
+      {/*
+        Com o ícone de recados no topo (só o dono da instalação), a conta de
+        360px não fecha mais com os dois: o tema cede o lugar até 411px, e o
+        ícone de recados é quem some abaixo de 360px.
+      */}
+      <ThemeToggle className={cedeAosRecados ? "max-[411px]:hidden" : "max-[359px]:hidden"} />
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button variant="ghost" size="icon" className="rounded-full" aria-label={`${t("Menu do usuário")}: ${initials(user.full_name, user.email)}`}>
@@ -130,6 +154,23 @@ export function UserMenu() {
               </DropdownMenuItem>
               <DropdownMenuSeparator />
             </>
+          )}
+          {/*
+            INSTALAR O APLICATIVO (ADR-0006, F5). Só aparece quando há uma ação
+            direta: o navegador já ofereceu a instalação (abre o diálogo dele) ou é
+            iPhone (leva ao passo a passo). Some depois de instalar.
+          */}
+          {convite !== null && (
+            <DropdownMenuItem
+              data-testid="instalar-aplicativo-no-menu"
+              onClick={() => {
+                if (convite === "pedido") void pedirInstalacao().catch(() => undefined);
+                else router.push("/app/settings/aplicativo");
+              }}
+            >
+              <DownloadSimple size={16} className="mr-2" aria-hidden />
+              {t("Instalar o aplicativo")}
+            </DropdownMenuItem>
           )}
           <DropdownMenuItem disabled={isPending} onClick={() => startTransition(async () => { await signOut(); })}>
             <SignOut size={16} className="mr-2" aria-hidden />

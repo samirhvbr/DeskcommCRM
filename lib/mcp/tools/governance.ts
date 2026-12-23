@@ -22,8 +22,10 @@ import { logger } from "@/lib/logger";
 import { normalizarTags } from "@/lib/contacts/tag-normalizada";
 import { conversationTagSchema, conversationTagsSchema } from "@/lib/schemas/messaging";
 import { getQueueStatus } from "@/lib/routing/queue";
+import { marcaDoAssistido } from "@/lib/automation/parada-no-assistido";
 import type { McpContext } from "../types";
 import type { McpToolDefinition } from "../types";
+import { falhaInterna } from "../falha-interna";
 
 /** Payload de auditoria a partir do ator do ctx (user humano ou ai_agent). */
 function actorAudit(ctx: McpContext): {
@@ -36,7 +38,7 @@ function actorAudit(ctx: McpContext): {
   }
   return {
     actorUserId: null,
-    metadataActor: { actor_type: actor.type, actor_id: actor.id },
+    metadataActor: { actor_type: actor.type, actor_id: actor.id, ...marcaDoAssistido(actor) },
   };
 }
 
@@ -80,7 +82,7 @@ export const crmAssignConversation: McpToolDefinition<typeof assignInputShape> =
       .eq("id", parsed.conversation_id)
       .eq("organization_id", ctx.organizationId)
       .maybeSingle();
-    if (convErr) throw new Error(convErr.message);
+    if (convErr) throw new Error(falhaInterna(ctx, "crm_assign_conversation.conversa", convErr));
     if (!conv) throw new Error("conversation_not_found");
 
     const currentOwner = conv.assigned_to_user_id ?? null;
@@ -120,7 +122,7 @@ export const crmAssignConversation: McpToolDefinition<typeof assignInputShape> =
       p_enforce_expected: true,
       p_source_job_id: ctx.sourceJobId ?? null,
     });
-    if (assignErr) throw new Error(assignErr.message);
+    if (assignErr) throw new Error(falhaInterna(ctx, "crm_assign_conversation.atribuir", assignErr));
     if (!Array.isArray(rows) || rows.length === 0) {
       // 0 rows = perdeu o optimistic lock. Re-lê: se o dono já é o alvo, foi a
       // corrida idêntica (sibling aplicou) ⇒ idempotente. Senão, outro assign
@@ -228,7 +230,7 @@ export const crmManageTags: McpToolDefinition<typeof tagsInputShape> = {
       .eq("id", input.target_id)
       .eq("organization_id", ctx.organizationId)
       .maybeSingle();
-    if (fetchErr) throw new Error(fetchErr.message);
+    if (fetchErr) throw new Error(falhaInterna(ctx, "crm_manage_tags.ler", fetchErr));
     if (!data) throw new Error("target_not_found");
     const row = data as unknown as { tags: string[] | null; contact_id?: string | null };
 
@@ -258,7 +260,7 @@ export const crmManageTags: McpToolDefinition<typeof tagsInputShape> = {
       .update({ tags: nextTags })
       .eq("id", input.target_id)
       .eq("organization_id", ctx.organizationId);
-    if (updateErr) throw new Error(updateErr.message);
+    if (updateErr) throw new Error(falhaInterna(ctx, "crm_manage_tags.gravar", updateErr));
 
     const a = actorAudit(ctx);
     await audit({
@@ -394,6 +396,10 @@ export const crmGetQueueStatus: McpToolDefinition<typeof queueInputShape> = {
   requiresRole: "agent",
   requiresScope: "mcp:read",
   handler: async (_input, ctx) => {
-    return getQueueStatus(ctx.supabase, ctx.organizationId, new Date());
+    try {
+      return await getQueueStatus(ctx.supabase, ctx.organizationId, new Date());
+    } catch (causa) {
+      throw new Error(falhaInterna(ctx, "crm_get_queue_status", causa));
+    }
   },
 };

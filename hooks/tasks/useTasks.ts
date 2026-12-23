@@ -2,6 +2,8 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { useConsultaDepoisDeMontar } from "@/hooks/ui/useDepoisDeMontar";
+
 import {
   proximoEstadoAoAlternar,
   type EdicaoDaTarefa,
@@ -34,6 +36,16 @@ export interface FiltrosDeTarefa {
   assigned_to?: string;
   /** Só as tarefas de negócios deste funil. Ausente = de todos os funis (e as tarefas soltas também). */
   pipeline_id?: string;
+  /**
+   * Só as tarefas que EXIBEM este setor (#4883): o selo vem da conversa (ou do
+   * negócio), e o filtro casa com ele — não com o setor de quem tem a tarefa.
+   */
+  sector_id?: string;
+  /**
+   * `true` = a rota anexa a cada tarefa o setor que o SELO mostra (`tarefa.setor`,
+   * com a origem). A tela de Tarefas pede; as outras listas, não.
+   */
+  com_setor?: boolean;
   /**
    * Teto de linhas desta busca. Ausente = o teto da rota (500). O QUADRO pede
    * um número menor (`LIMITE_DO_QUADRO`): ele desenha todas as colunas de uma
@@ -79,10 +91,14 @@ export function useTasks(filtros: FiltrosDeTarefa = {}, opcoes: OpcoesDeTarefas 
   if (filtros.aberto) params.set("aberto", "true");
   if (filtros.assigned_to) params.set("assigned_to", filtros.assigned_to);
   if (filtros.pipeline_id) params.set("pipeline_id", filtros.pipeline_id);
+  if (filtros.sector_id) params.set("sector_id", filtros.sector_id);
+  if (filtros.com_setor) params.set("com_setor", "true");
   if (filtros.limite) params.set("limite", String(filtros.limite));
   const qs = params.toString();
 
-  const query = useQuery({
+  const habilitada = opcoes.enabled ?? true;
+  // O contador do menu busca as tarefas antes de a página hidratar (ver `useConsultaDepoisDeMontar`).
+  const query = useConsultaDepoisDeMontar(useQuery({
     queryKey: [...CHAVE, qs],
     queryFn: async () => {
       const res = await fetch(qs ? `${BASE}?${qs}` : BASE);
@@ -91,8 +107,8 @@ export function useTasks(filtros: FiltrosDeTarefa = {}, opcoes: OpcoesDeTarefas 
     staleTime: 10_000,
     refetchOnWindowFocus: true,
     refetchInterval: opcoes.refetchInterval,
-    enabled: opcoes.enabled ?? true,
-  });
+    enabled: habilitada,
+  }), habilitada);
 
   // O QUADRO também: o card mostra o selo das tarefas do negócio, e quem cria
   // ou conclui uma tarefa pelo dossiê precisa ver o selo mudar ao fechar o

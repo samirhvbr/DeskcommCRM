@@ -19,6 +19,9 @@
  *    da bolha de voz. E a Meta **não converte** — quem manda mp3 com `voice:true` erra;
  *    o outro canal converte por nós, este não.
  */
+import { fetchNoEnderecoConferido } from "@/lib/automation/outbound-fetch";
+import { assertDestinoResolvidoSeguro } from "@/lib/automation/outbound-ip";
+import { lerMidiaComTeto } from "@/lib/messaging/media/ler-midia-com-teto";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { metaContactsPayload } from "@/lib/channels/meta/contact-card";
 import { graphBaseUrl } from "@/lib/channels/meta/graph-base";
@@ -62,6 +65,22 @@ export function contactPayload(env: OutboundEnvelope): Record<string, unknown> |
   };
 }
 
+/**
+ * Texto puro → objeto `text` da Cloud API.
+ *
+ * A Cloud API só desenha a prévia de um link (miniatura, título e, para
+ * YouTube, o player no próprio WhatsApp) quando o envio pede `preview_url:
+ * true`; o padrão é `false`, e o link chega cru. A WAHA, que espelha o app,
+ * desenha a prévia sozinha — sem este campo o mesmo texto do agente parecia
+ * diferente conforme o canal. Só liga quando há URL http(s) no corpo: pedir
+ * prévia de texto sem link não muda nada para quem recebe.
+ */
+export function textPayload(env: OutboundEnvelope): Record<string, unknown> {
+  const body = env.body ?? "";
+  const temLink = /https?:\/\/\S/i.test(body);
+  return { type: "text", text: temLink ? { body, preview_url: true } : { body } };
+}
+
 /** `kind` do envelope → objeto de mídia da Cloud API. */
 export function mediaPayload(env: OutboundEnvelope): Record<string, unknown> | null {
   if (!env.media) return null;
@@ -87,6 +106,26 @@ export function mediaPayload(env: OutboundEnvelope): Record<string, unknown> | n
         },
       };
   }
+}
+
+/**
+ * Citação → objeto `context` da Cloud API (#4880).
+ *
+ * O valor que chega em `replyToExternalId` JÁ é o identificador deste canal: é
+ * o `wamid` que a Graph devolveu no envio e que o handler gravou na linha. Não
+ * há prefixo a montar nem formato a corrigir — `idCompletoDaMensagem` existe no
+ * outro canal porque lá o id é curto e precisa do destinatário para virar
+ * endereço; aqui, reformatar quebraria a citação.
+ *
+ * Devolve `null` quando o campo falta, é `null` ou chega em branco. O `send` é
+ * que decide não pôr a chave: `context: {}` não é "sem citação", é corpo
+ * inválido — a Meta recusa `context` sem `message_id` (#100).
+ */
+export function contextPayload(env: OutboundEnvelope): { message_id: string } | null {
+  // `trim` só para o caso de espaço sobrando virar citação de um id que não
+  // existe; um `wamid` não tem espaço dentro, então nada de real é tocado.
+  const citado = env.replyToExternalId?.trim();
+  return citado ? { message_id: citado } : null;
 }
 
 export const metaCloudAdapter: ChannelAdapter = {
@@ -241,25 +280,37 @@ export const metaCloudAdapter: ChannelAdapter = {
     // Se algum dia a lista precisar crescer de novo, cresça por SUFIXO de
     // domínio da Meta — nunca para host arbitrário, e nunca sem `https:`.
     const HOSTS_DE_MIDIA_DA_META = [".fbsbx.com", ".fbcdn.net"] as const;
-    const mediaUrl = new URL(metadata.url);
-    const hostPermitido = HOSTS_DE_MIDIA_DA_META.some(
-      (sufixo) => mediaUrl.hostname === sufixo.slice(1) || mediaUrl.hostname.endsWith(sufixo),
-    );
-    if (mediaUrl.protocol !== "https:" || !hostPermitido) {
-      throw new Error(
-        `meta_media_lookup_failed: host de mídia inesperado (${mediaUrl.protocol}//${mediaUrl.hostname}).`,
+    const signal = AbortSignal.timeout(30_000);
+    // Cada salto passa pela mesma allowlist e conecta no endereço conferido. A
+    // chave só acompanha a origem que a Graph anunciou.
+    const buscarMidia = async (alvo: URL, comChave: boolean): Promise<Response> => {
+      const hostPermitido = HOSTS_DE_MIDIA_DA_META.some(
+        (sufixo) => alvo.hostname === sufixo.slice(1) || alvo.hostname.endsWith(sufixo),
       );
+      if (alvo.protocol !== "https:" || !hostPermitido) {
+        throw new Error(
+          `meta_media_lookup_failed: host de mídia inesperado (${alvo.protocol}//${alvo.hostname}).`,
+        );
+      }
+      const enderecos = await assertDestinoResolvidoSeguro(alvo.hostname);
+      return fetchNoEnderecoConferido(alvo, { ...(comChave ? { headers } : {}), signal }, enderecos);
+    };
+    const mediaUrl = new URL(metadata.url);
+    let atual = mediaUrl;
+    let download = await buscarMidia(atual, true);
+    for (let salto = 0; salto < 3; salto += 1) {
+      const desvio = download.status >= 300 && download.status < 400 ? download.headers.get("location") : null;
+      if (!desvio) break;
+      await download.body?.cancel().catch(() => undefined);
+      atual = new URL(desvio, atual);
+      download = await buscarMidia(atual, atual.origin === mediaUrl.origin);
     }
-
-    const download = await fetch(mediaUrl.toString(), {
-      headers,
-      signal: AbortSignal.timeout(30_000),
-    });
     if (!download.ok) {
+      await download.body?.cancel().catch(() => undefined);
       throw new Error(`meta_media_download_failed: ${download.status} ${download.statusText}`.trim());
     }
 
-    const buffer = Buffer.from(await download.arrayBuffer());
+    const buffer = await lerMidiaComTeto(download);
     const mime =
       download.headers.get("content-type")?.split(";")[0]?.trim() ||
       metadata.mime_type ||
@@ -353,9 +404,13 @@ export const metaCloudAdapter: ChannelAdapter = {
     const corpo =
       contactPayload(envelope) ??
       mediaPayload(envelope) ??
-      { type: "text", text: { body: envelope.body ?? "" } };
+      textPayload(envelope);
 
+    // Depois do `beforeSend` e antes do fetch: `beforeSend` é o último ponto que
+    // pode RECUSAR o envio, e resolver a citação para uma mensagem que não sai
+    // seria trabalho à toa. Uma leitura só, não uma por ramo de conteúdo.
     await envelope.beforeSend?.();
+    const contexto = contextPayload(envelope);
     const res = await fetch(
       `${graphBaseUrl()}/${creds.phoneNumberId}/messages`,
       {
@@ -369,6 +424,12 @@ export const metaCloudAdapter: ChannelAdapter = {
           recipient_type: "individual",
           to: envelope.to,
           ...corpo,
+          // Citação (#4880): `context` mora no nível de `messaging_product`/`to`,
+          // irmão de `type` — dentro de `text`/`image` a Meta ignora e o cliente
+          // recebe a mensagem solta, que é o defeito que a issue relata. Sem
+          // citação a chave não existe; nem vazia, porque `context: {}` é corpo
+          // inválido para a Graph.
+          ...(contexto ? { context: contexto } : {}),
         }),
       },
     );

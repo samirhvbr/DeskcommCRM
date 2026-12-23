@@ -16,6 +16,13 @@ vi.mock("@/lib/impersonate/support", () => ({ requireSupportWrite: mocks.require
 vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: mocks.createAdminClient }));
 vi.mock("@/lib/audit", () => ({ audit: mocks.audit }));
 vi.mock("@/lib/i18n/dicionario", () => ({ traduzir: mocks.traduzir }));
+// `resolveAuthDual` (ramo de sessão) cria o cliente de sessão; o token não é usado aqui.
+vi.mock("@/lib/supabase/server", () => ({ createClient: vi.fn(async () => ({})) }));
+vi.mock("@/lib/ai/dispatcher/rate-limit", () => ({ checkRateLimit: vi.fn() }));
+vi.mock("@/lib/mcp/auth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/mcp/auth")>()),
+  validateBearerToken: vi.fn(),
+}));
 
 import { GET, POST } from "./route";
 
@@ -32,6 +39,7 @@ interface MundoOpts {
   maiorVersao?: number | null;
   /** settings devolvidos à leitura de organizations (merge de modelos_ocultos) */
   settings?: unknown;
+  settingsReadError?: boolean;
 }
 
 function montarMundo(opts: MundoOpts = {}) {
@@ -59,6 +67,7 @@ function montarMundo(opts: MundoOpts = {}) {
   cadeia.limit = () => cadeia;
   cadeia.maybeSingle = async () => {
     if (tabela === "organizations") {
+      if (opts.settingsReadError) return { data: null, error: { message: "timeout" } };
       return { data: opts.settings === undefined ? null : { settings: opts.settings }, error: null };
     }
     if (cadeia.ordenou) {
@@ -94,7 +103,7 @@ describe("GET /api/v1/settings/proposal-templates", () => {
 
   it("como viewer devolve 8 itens quando o banco não tem cópia", async () => {
     montarMundo({ papel: "viewer" });
-    const res = await GET();
+    const res = await GET(new Request("http://x") as never);
     expect(res.status).toBe(200);
     expect(((await corpo(res)).data as unknown[])).toHaveLength(8);
   });
@@ -172,6 +181,23 @@ describe("POST /api/v1/settings/proposal-templates", () => {
     const res = await POST(post({ acao: "ocultar", slug: "empresa_locacao" }) as never);
     expect(res.status).toBe(422);
     expect(mundo.atualizado()).toBeUndefined();
+  });
+
+  it.each(["ocultar", "mostrar"])("%s does not overwrite settings after a read failure", async (acao) => {
+    const mundo = montarMundo({ settingsReadError: true });
+    const res = await POST(post({ acao, slug: "ecommerce" }) as never);
+    expect(mundo.atualizado()).toBeUndefined();
+    expect(mocks.audit).not.toHaveBeenCalled();
+    expect(res.status).toBe(500);
+    expect((await corpo(res)).error?.code).toBe("internal_error");
+  });
+
+  it("does not report success when the organization row is missing", async () => {
+    const mundo = montarMundo();
+    const res = await POST(post({ acao: "ocultar", slug: "ecommerce" }) as never);
+    expect(res.status).toBe(500);
+    expect(mundo.atualizado()).toBeUndefined();
+    expect(mocks.audit).not.toHaveBeenCalled();
   });
 
   it("ocultar faz merge: não apaga enabled nem outras chaves de settings", async () => {

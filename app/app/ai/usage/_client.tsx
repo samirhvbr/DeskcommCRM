@@ -48,7 +48,7 @@ function StatCard({
 function StatSkeletons() {
   return (
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-      {Array.from({ length: 6 }).map((_, i) => (
+      {Array.from({ length: 7 }).map((_, i) => (
         <Card key={i} className="p-4">
           <Skeleton className="h-3 w-24" />
           <Skeleton className="mt-2 h-8 w-32" />
@@ -108,6 +108,19 @@ export function UsageDashboardClient({ agents, initial }: Props) {
               value={formatCentsUSD(q.data.totals.cost_cents)}
             />
             {/*
+              O total de tokens do período (#6866): quem compra a IA dentro de um
+              plano compra em tokens, e o número só existia ponto a ponto no
+              gráfico. Entrada e saída vão no hint porque têm preços diferentes.
+              A entrada já inclui a parte lida do cache.
+            */}
+            <StatCard
+              label={t("Tokens no período")}
+              value={q.data.totals.total_tokens.toLocaleString("pt-BR")}
+              hint={`${q.data.totals.input_tokens.toLocaleString("pt-BR")} ${t("de entrada (com o cache)")} · ${(
+                q.data.totals.total_tokens - q.data.totals.input_tokens
+              ).toLocaleString("pt-BR")} ${t("de saída")}`}
+            />
+            {/*
               Este card se chamava "Atendimentos com IA" e contava linhas de
               `llm_calls` — CHAMADAS ao modelo. Um turno do agente faz várias
               (ferramentas, classificadores), então o número inflava o volume de
@@ -136,10 +149,22 @@ export function UsageDashboardClient({ agents, initial }: Props) {
             />
             <StatCard
               label={t("Taxa de cache")}
-              value={`${(q.data.totals.cache_hit_rate * 100).toLocaleString("pt-BR", {
-                maximumFractionDigits: 1,
-              })}%`}
-              hint={t("do texto enviado à IA veio do cache, que custa bem menos")}
+              // Sem chamada cacheável no recorte não há o que medir: "0%" leria
+              // como cache quebrado, o falso alarme que o #4362 tira da tela.
+              value={
+                q.data.totals.cacheable_invocations === 0
+                  ? "—"
+                  : `${(q.data.totals.cache_hit_rate * 100).toLocaleString("pt-BR", {
+                      maximumFractionDigits: 1,
+                    })}%`
+              }
+              hint={
+                q.data.totals.cacheable_invocations === 0
+                  ? t("nenhuma chamada no período passa do tamanho que o provedor guarda em cache")
+                  : t(
+                      "do texto das chamadas que o provedor guarda em cache (entrada ≥ 1.024 tokens); as menores ficam fora da conta",
+                    )
+              }
             />
             <StatCard
               label={t("Passaram para uma pessoa")}

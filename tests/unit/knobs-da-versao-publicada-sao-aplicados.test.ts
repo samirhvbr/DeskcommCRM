@@ -27,10 +27,11 @@
  * instrumento que não achou problema.
  */
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
 const RAIZ = process.cwd();
 const CONFIG = path.join("lib", "agent-engine", "agent", "agent-config.ts");
@@ -54,35 +55,92 @@ function camposDaConfig(): string[] {
   return [...src.slice(ini, fim).matchAll(/^ {2}(\w+)\??:/gm)].map((m) => m[1]!);
 }
 
-/** Arquivos que leem o campo, fora do próprio módulo que o carrega. */
-function consumidoresDe(campo: string): string[] {
-  try {
-    const saida = execFileSync(
-      "git",
-      ["grep", "-l", "-e", `agentConfig.${campo}`, "-e", `agentConfig?.${campo}`, "--", "lib", "workers", "app"],
-      { cwd: RAIZ, encoding: "utf8" },
-    );
-    return saida.split("\n").filter((f) => f !== "" && !f.includes("agent-config"));
-  } catch {
-    // `git grep` sai com 1 quando não encontra nada — ausência, não falha.
-    return [];
-  }
+/**
+ * Os nomes EXATOS pelos quais o motor lê a config publicada. Lista fechada, com
+ * borda de palavra: um nome que só CONTÉM um destes não conta (controle negativo
+ * abaixo).
+ *
+ * `agentConfigDaReacao` é a do dreno (#6519): na reação o agente é lido antes do
+ * portão de elegibilidade, e a leitura de `reacaoAbreTurno` ali é o consumidor real.
+ */
+const LEITORES = ["agentConfig", "agentConfigDaReacao"] as const;
+
+function padroesDeLeitura(campos: string[]): string[] {
+  return campos.flatMap((campo) =>
+    LEITORES.flatMap((leitor) => ["-e", `${leitor}.${campo}`, "-e", `${leitor}?.${campo}`]),
+  );
+}
+
+/** `git grep -o` devolve a leitura inteira; o campo é o que vem depois do último ponto. */
+function camposDaSaida(saida: string): Set<string> {
+  return new Set(saida.trimEnd().split("\n").map((match) => match.slice(match.lastIndexOf(".") + 1)));
+}
+
+/** Busca as leituras exatas em uma só varredura, fora do módulo que carrega a configuração. */
+function camposConsumidos(campos: string[]): Set<string> {
+  const saida = execFileSync(
+    "git",
+    [
+      "grep", "-h", "-o", "-F", "-w", ...padroesDeLeitura(campos), "--", "lib", "workers", "app",
+      ":(exclude,glob)**/*agent-config*",
+    ],
+    { cwd: RAIZ, encoding: "utf8" },
+  );
+  return camposDaSaida(saida);
 }
 
 describe("knobs da versão publicada", () => {
+  let campos: string[];
+  let consumidos: Set<string>;
+
+  beforeAll(() => {
+    campos = camposDaConfig();
+    consumidos = camposConsumidos(campos);
+  }, 60_000);
+
   it("o instrumento enxerga (controle positivo)", () => {
-    const campos = camposDaConfig();
     expect(campos.length, "a interface da config veio vazia — o parser quebrou").toBeGreaterThan(15);
     expect(campos).toContain("systemPrompt");
     expect(
-      consumidoresDe("systemPrompt").length,
-      "nem o system_prompt foi encontrado: o grep não está enxergando o repo",
-    ).toBeGreaterThan(0);
+      consumidos.has("systemPrompt"),
+      "a busca no repositório não encontrou leituras de systemPrompt",
+    ).toBe(true);
+  });
+
+  it("só os leitores da lista contam (controle negativo)", () => {
+    // A mesma busca, sobre um arquivo que traz um leitor válido e três quase
+    // iguais. Se a lista afrouxar (prefixo, outro nome, sem borda de palavra), um
+    // campo sem consumidor real passa a contar como aplicado e a cerca cala.
+    const pasta = mkdtempSync(path.join(tmpdir(), "knobs-leitores-"));
+    try {
+      writeFileSync(
+        path.join(pasta, "amostra.ts"),
+        [
+          "const a = agentConfigDaReacao?.reacaoAbreTurno;",
+          "const b = outraConfig?.systemPrompt;",
+          "const c = meuagentConfigDaReacao?.historyTokenWindow;",
+          "const d = agentConfigDaReacaoAntiga?.model;",
+          "const e = agentConfigDaReacao?.maxStepsX;",
+        ].join("\n"),
+      );
+      const saida = execFileSync(
+        "git",
+        [
+          "grep", "--no-index", "-h", "-o", "-F", "-w",
+          ...padroesDeLeitura(["reacaoAbreTurno", "systemPrompt", "historyTokenWindow", "model", "maxSteps"]),
+          "--", ".",
+        ],
+        { cwd: pasta, encoding: "utf8" },
+      );
+      expect([...camposDaSaida(saida)]).toEqual(["reacaoAbreTurno"]);
+    } finally {
+      rmSync(pasta, { recursive: true, force: true });
+    }
   });
 
   it("todo campo carregado tem quem o aplique", () => {
-    const orfaos = camposDaConfig().filter(
-      (c) => !(c in SEM_CONSUMIDOR_ACEITO) && consumidoresDe(c).length === 0,
+    const orfaos = campos.filter(
+      (c) => !(c in SEM_CONSUMIDOR_ACEITO) && !consumidos.has(c),
     );
     expect(
       orfaos,

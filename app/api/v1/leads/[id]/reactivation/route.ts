@@ -21,11 +21,12 @@ import { type NextRequest } from "next/server";
 import { z } from "zod";
 
 import { fail, ok } from "@/lib/api/wrappers";
-import { requireRole } from "@/lib/auth/require-role";
+import { resolveAuthDual, tetoDeEscritaDoToken } from "@/lib/api/auth-dual";
 import { emitLeadActivity } from "@/lib/leads/activity-emitter";
 import { registraFalhaDeAtividade } from "@/lib/leads/activity-write-failure";
-import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { traduzir } from "@/lib/i18n/dicionario";
+import { IDIOMA_PADRAO } from "@/lib/i18n/idiomas";
 
 export const dynamic = "force-dynamic";
 
@@ -46,19 +47,25 @@ export async function POST(req: NextRequest, ctx: RouteCtx): Promise<Response> {
   const requestId = randomUUID();
   const { id: leadId } = await ctx.params;
 
-  const guard = await requireRole("agent", { requestId });
-  if (!guard.ok) return guard.response;
-  const t = (texto: string) => traduzir(texto, guard.user.idioma);
-  const orgId = guard.org.orgId;
-  const userId = guard.user.id;
+  const authz = await resolveAuthDual(req, {
+    requestId,
+    resource: "crm_leads",
+    role: "agent",
+    scope: "mcp:write",
+  });
+  if (!authz.ok) return authz.response;
+  const teto = await tetoDeEscritaDoToken(authz, "leads_reactivation", requestId);
+  if (teto) return teto;
+  const { supabase, organizationId, actor, idioma } = authz;
+  const t = (texto: string) => traduzir(texto, idioma ?? IDIOMA_PADRAO);
+  const orgId = organizationId;
+  const userId = actor.type === "user" ? actor.id : null;
 
   const parsed = Body.safeParse(await req.json().catch(() => null));
   if (!parsed.success) {
     return fail("invalid_body", t("decision e proposal_id são obrigatórios."), 400, { requestId });
   }
   const { decision, proposal_id } = parsed.data;
-
-  const supabase = await createClient();
 
   // O UPDATE condicional É a trava: `status = 'pending'` no WHERE. Ler-e-depois-
   // escrever deixaria a janela em que o watcher vence a proposta no meio.
@@ -83,16 +90,52 @@ export async function POST(req: NextRequest, ctx: RouteCtx): Promise<Response> {
     // saber que a proposta venceu, senão ela clica de novo achando que falhou.
     const { data: existe } = await supabase
       .from("crm_lead_reactivations")
-      .select("status")
+      .select("status, decided_at, expires_at")
       .eq("id", proposal_id)
       .eq("lead_id", leadId)
+      .eq("organization_id", orgId)
       .maybeSingle();
     if (existe) {
+      const proposta = existe as {
+        status: string;
+        decided_at: string | null;
+        expires_at: string | null;
+      };
+      // ⚠️ `expired` TEM TRÊS MOTIVOS (#6721). O vencimento (`venceReativacoes`)
+      // só alcança proposta com `expires_at` no passado e grava `decided_at =
+      // now`. Os outros dois gravam `decided_at` ANTES do prazo: o fecho do
+      // negócio (o gatilho do #6718 e o `encerraPropostaDeReativacao` chamado
+      // pelo encerramento) e o RETORNO do cliente (o mesmo
+      // `encerraPropostaDeReativacao`, chamado pelo risk-worker no ramo
+      // `lead_reactivated`, com o negócio ainda aberto). Por isso
+      // `decided_at < expires_at` separa o prazo dos outros dois, e o status do
+      // negócio separa o fecho do retorno. A regra vale enquanto todo escritor
+      // de `expired` seguir esse padrão — coluna de motivo pediria migration,
+      // fora desta fatia.
+      const encerradaPeloPrazo =
+        !proposta.decided_at ||
+        !proposta.expires_at ||
+        new Date(proposta.decided_at).getTime() >= new Date(proposta.expires_at).getTime();
+      let motivo = t("decidida");
+      if (proposta.status === "expired") {
+        if (encerradaPeloPrazo) {
+          motivo = t("encerrada pelo prazo");
+        } else {
+          const { data: negocio } = await supabase
+            .from("crm_leads")
+            .select("status")
+            .eq("id", leadId)
+            .eq("organization_id", orgId)
+            .maybeSingle();
+          motivo =
+            (negocio as { status: string } | null)?.status === "open"
+              ? t("encerrada porque o negócio voltou a andar")
+              : t("encerrada porque o negócio fechou");
+        }
+      }
       return fail(
         "reactivation_not_pending",
-        `${t("Esta sugestão já foi")} ${
-          (existe as { status: string }).status === "expired" ? t("encerrada pelo prazo") : t("decidida")
-        }.`,
+        `${t("Esta sugestão já foi")} ${motivo}.`,
         409,
         { requestId },
       );
@@ -104,6 +147,7 @@ export async function POST(req: NextRequest, ctx: RouteCtx): Promise<Response> {
     .from("crm_leads")
     .select("contact_id")
     .eq("id", leadId)
+    .eq("organization_id", orgId)
     .maybeSingle();
   const contactId = (lead as { contact_id: string | null } | null)?.contact_id ?? null;
 
@@ -133,7 +177,8 @@ export async function POST(req: NextRequest, ctx: RouteCtx): Promise<Response> {
       .gt("next_run_at", new Date().toISOString())
       .maybeSingle();
     if (!pendente) {
-      const { error: cronErr } = await supabase.from("cron_jobs").insert({
+      // `cron_jobs` é escrita só pelo servidor; negócio e contato vieram da RLS do caller.
+      const { error: cronErr } = await createAdminClient().from("cron_jobs").insert({
         organization_id: orgId,
         contact_id: contactId,
         kind: "at",
@@ -160,7 +205,7 @@ export async function POST(req: NextRequest, ctx: RouteCtx): Promise<Response> {
     type: decision === "accept" ? "reactivation_accepted" : "reactivation_dismissed",
     sourceModule: "crm",
     sourceId: leadId,
-    actor: { type: "user", id: userId },
+    actor: authz.actor,
     // Nomeia a decisão, nunca o conteúdo da proposta nem dado do negócio.
     // Canônico em português: quem traduz é a LEITURA (`t(item.reason)`). Ver o
     // bloco "vocabulario de dominio persistido" em `lib/i18n/dicionario.ts`.

@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ConversationHeader } from "./ConversationHeader";
 import type { ConversationWithContact } from "@/hooks/inbox/useConversationsRealtime";
@@ -495,6 +495,17 @@ describe("ConversationHeader — por qual número a resposta sai (Spec 31, B2)",
     );
   });
 
+  it("a linha tem o número inteiro no title, para o truncate de 768 px não escondê-lo (#4242, item 3)", () => {
+    resposta.endereco = doExtra;
+    render(<ConversationHeader conversation={comTelefone()} />);
+
+    const linha = screen.getByTestId("resposta-sai-por");
+    const titulo = linha.getAttribute("title") ?? "";
+    // Sabotagem: tirar o `title` faz este caso cair — sobra só o texto cortado.
+    expect(titulo).toBe(linha.textContent);
+    expect(titulo.replace(/\D/g, "")).toContain((doExtra.phone_number ?? "").replace(/\D/g, ""));
+  });
+
   it.each<[string, Partial<EnderecoDaResposta>]>([
     ["a ficha não tem extra", { has_extras: false }],
     ["o canal responde pelo principal", { follows_last_inbound: false }],
@@ -504,5 +515,67 @@ describe("ConversationHeader — por qual número a resposta sai (Spec 31, B2)",
     render(<ConversationHeader conversation={comTelefone()} />);
 
     expect(screen.queryByTestId("resposta-sai-por")).toBeNull();
+  });
+});
+
+
+describe("celular deitado (max-height: 600px e pointer: coarse) — o que sai da barra entra no menu", () => {
+  /**
+   * `matchMedia` do jsdom não existe: o dublê avalia cada condição da
+   * pergunta (`(a) and (b)`) contra uma tela de altura `curta` e ponteiro
+   * `ponteiro`. Condição que ele não conhece responde "não".
+   */
+  function comAlturaCurta(curta: boolean, ponteiro: "coarse" | "fine" = "coarse") {
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      configurable: true,
+      value: (query: string) => ({
+        matches: query.split(" and ").every((c) =>
+          c.trim() === "(max-height: 600px)" ? curta : c.trim() === `(pointer: ${ponteiro})`,
+        ),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      }),
+    });
+  }
+
+  afterEach(() => {
+    delete (window as unknown as { matchMedia?: unknown }).matchMedia;
+  });
+
+  it("em tela alta, Transferir, Fechar e a lupa seguem na barra", () => {
+    comAlturaCurta(false);
+    render(<ConversationHeader conversation={conversa("open")} onBuscar={() => {}} />);
+    expect(screen.getByTestId("acao-transferir")).toBeTruthy();
+    expect(screen.getByTestId("acao-fechar")).toBeTruthy();
+    expect(screen.getByTestId("buscar-na-conversa")).toBeTruthy();
+  });
+
+  it("em tela curta, eles saem da barra e entram no ⋯ com o mesmo nome", async () => {
+    comAlturaCurta(true);
+    render(<ConversationHeader conversation={conversa("open")} onBuscar={() => {}} />);
+    // A barra guarda só o essencial: nada de Transferir, Fechar ou lupa.
+    expect(screen.queryByTestId("acao-transferir")).toBeNull();
+    expect(screen.queryByTestId("acao-fechar")).toBeNull();
+    expect(screen.queryByTestId("buscar-na-conversa")).toBeNull();
+    // E nada some da conversa: os três estão no menu com o mesmo texto.
+    const menu = await abrirOMenu();
+    expect(within(menu).getByTestId("acao-transferir-menu")).toBeTruthy();
+    expect(within(menu).getByTestId("acao-fechar-menu")).toBeTruthy();
+    expect(within(menu).getByTestId("buscar-na-conversa-menu")).toBeTruthy();
+  });
+
+  it("no computador com janela baixa (ponteiro fino), a barra fica inteira", () => {
+    // Notebook com escala de 150 %: ~600 px úteis, mas mouse. Não é celular deitado.
+    comAlturaCurta(true, "fine");
+    render(<ConversationHeader conversation={conversa("open")} onBuscar={() => {}} />);
+    expect(screen.getByTestId("acao-transferir")).toBeTruthy();
+    expect(screen.getByTestId("acao-fechar")).toBeTruthy();
+    expect(screen.getByTestId("buscar-na-conversa")).toBeTruthy();
   });
 });

@@ -197,6 +197,15 @@ export const CATALOGO_DA_INSTALACAO: readonly ChaveDaInstalacao[] = [
     telaDona: "cobranca",
   },
   {
+    chave: "COBRANCA_COMISSAO_INDICACAO_PERCENTUAL",
+    rotulo: "Comissão de indicação (%)",
+    explicacao: "Percentual inteiro de 0 a 100 sobre o preço do plano pago. O padrão é 20%.",
+    grupo: "integracao",
+    natureza: "numero",
+    controle: "edita",
+    telaDona: "cobranca",
+  },
+  {
     chave: "STRIPE_SECRET_KEY",
     rotulo: "Chave secreta da Stripe",
     explicacao:
@@ -231,6 +240,26 @@ export const CATALOGO_DA_INSTALACAO: readonly ChaveDaInstalacao[] = [
     rotulo: "Token dos avisos de pagamento do Asaas",
     explicacao:
       "Confere que um aviso de pagamento veio mesmo do Asaas. É criado quando você conecta a chave; se o Asaas pedir o cadastro manual do aviso, a tela mostra o token uma única vez.",
+    grupo: "integracao",
+    natureza: "segredo",
+    controle: "edita",
+    telaDona: "cobranca",
+  },
+  {
+    chave: "EFI_CLIENT",
+    rotulo: "Credencial do Efi Bank",
+    explicacao:
+      "Client-Id e Client-Secret da aplicação do Efi, separados por dois-pontos e precedidos do ambiente (teste ou producao). Homologação e produção são pares diferentes de chaves.",
+    grupo: "integracao",
+    natureza: "segredo",
+    controle: "edita",
+    telaDona: "cobranca",
+  },
+  {
+    chave: "EFI_WEBHOOK_TOKEN",
+    rotulo: "Token dos avisos de pagamento do Efi",
+    explicacao:
+      "Confere que um aviso de pagamento veio mesmo do Efi. É criado quando você conecta a credencial; o Efi não tem cadastro de aviso no painel, então a URL e o token viajam em cada cobrança.",
     grupo: "integracao",
     natureza: "segredo",
     controle: "edita",

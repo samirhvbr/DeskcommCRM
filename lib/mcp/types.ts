@@ -7,10 +7,10 @@ import type { MeetingBookingContext } from "@/lib/agenda/meet-delivery";
  * server core (org, role, actor, supabase admin client).
  */
 import type { z } from "zod";
-import type { SupabaseClient } from "@supabase/supabase-js";
 
 import type { Actor } from "@/lib/api/handlers/types";
 import type { Role } from "@/lib/auth/types";
+import type { createAdminClient } from "@/lib/supabase/admin";
 
 export interface McpContext {
   /** Somente o runtime in-process fornece o job original, nunca o cliente MCP. */
@@ -39,6 +39,10 @@ export interface McpContext {
    * saem do turno.
    */
   contatoDoTurno?: string;
+  /** Conversa resolvida pelo runtime, para encaminhamentos acionados pelas ferramentas. */
+  conversaDoTurno?: string;
+  /** Ferramentas da versão publicada do agente, postas pelo runtime (módulo `amigo`). */
+  amigoAgentToolIds?: readonly string[];
   organizationId: string;
   role: Role;
   actor: Actor;
@@ -46,8 +50,16 @@ export interface McpContext {
   /** Escopos da linha autenticada; nunca argumentos da ferramenta. */
   tokenScopes?: readonly string[];
   requestId: string;
-  /** Service-role admin client. Tools devem filtrar `organization_id` em toda query. */
-  supabase: SupabaseClient;
+  /**
+   * Service-role admin client. Tools devem filtrar `organization_id` em toda query.
+   *
+   * A anotação é `ReturnType<typeof createAdminClient>`, e não o genérico
+   * `SupabaseClient`, de propósito: é ela que prova a ORIGEM do cliente para a
+   * cerca de tenant (`tests/unit/admin-client-exige-filtro-de-tenant.test.ts`).
+   * Com o genérico, `ctx.supabase` era indistinguível do cliente de sessão e o
+   * caminho de `lib/mcp/server.ts` ficava fora da varredura.
+   */
+  supabase: ReturnType<typeof createAdminClient>;
 }
 
 export type McpToolCategory = "read" | "write" | "handoff";
@@ -64,6 +76,19 @@ export interface McpToolDefinition<TInput extends z.ZodRawShape = z.ZodRawShape>
    * Ausência → -32002 forbidden.
    */
   requiresScope: "mcp:read" | "mcp:write";
+  /**
+   * Os campos de id OPCIONAIS que são filtro: sem eles a ferramenta responde
+   * por todos os registros. Uuid de aterro neles é recusado com mensagem, em vez
+   * de descartado (`recusaDeFiltroDeAterro`). Campo com valor padrão não entra.
+   */
+  camposDeFiltro?: readonly (keyof TInput & string)[];
+  /**
+   * Teto PRÓPRIO de chamadas por minuto, por organização, cobrado além dos
+   * tetos gerais e depois do papel (`verificarTetoDaFerramenta`). Para a ferramenta que custa caro ao
+   * banco a cada chamada: no teto geral de 60 por minuto, uma chave em laço
+   * pesaria numa VPS pequena. Ausente = só os tetos gerais.
+   */
+  tetoPorMinuto?: number;
   /**
    * Atende token de empresa SUSPENSA (`McpAuthResult.orgSuspensa`). Só a
    * privacidade (LGPD nunca é bloqueada — decisão do dono, 30/09); a cerca
@@ -93,6 +118,31 @@ export interface McpToolDefinition<TInput extends z.ZodRawShape = z.ZodRawShape>
    * declara isto.
    */
   escritaDelegadaAoContato?: true;
+  /**
+   * A ferramenta é de um SERVIDOR MCP EXTERNO (#4445) — e de qual conexão.
+   *
+   * A marca existe para a ponte (`lib/ai/runtime/tools.ts`) saber duas coisas
+   * que nenhuma outra ferramenta precisa saber:
+   *
+   * 1. a escrita dela acontece NO SISTEMA DO TERCEIRO, não em registro do CRM:
+   *    por isso ela não passa pela conferência `escritaCabeNoTurno` (que existe
+   *    para impedir escrita em registro de OUTRO cliente do CRM) e não entra no
+   *    escopo de funil;
+   * 2. rodar durante o atendimento exige LIBERAÇÃO EXPLÍCITA — `escritaLiberada`
+   *    abaixo, lida de `organizations.settings.mcp_externo_escrita` para ESTA
+   *    conexão (`lib/mcp/servidor-externo/escrita-liberada.ts`). Sem liberação, a
+   *    chamada volta ao modelo como recusa nomeada `escrita_nao_liberada`, e não
+   *    como erro genérico de escopo.
+   *
+   * A `conexao` é o que vai para a auditoria (`metadata.conexao`) e para a
+   * mensagem da recusa: `compartilhado` para o servidor da organização, o id do
+   * servidor para os servidores do agente. Nenhuma tool compilada declara isto.
+   */
+  remotoExterno?: {
+    conexao: string;
+    /** `true` só quando a configuração da organização liberou ESTE nome nesta conexão. */
+    escritaLiberada: boolean;
+  };
   /**
    * O que a tool DECLARA quando a resposta é um vazio que NÃO é sucesso.
    *

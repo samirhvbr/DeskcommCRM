@@ -21,6 +21,8 @@
  */
 import { randomUUID } from "node:crypto";
 
+import { AppointmentSales } from "../../helpers/appointment-sales";
+
 export type OperacaoDaCadeia = "select" | "insert" | "update" | "upsert" | "delete";
 
 export type CadeiaRegistrada = {
@@ -95,6 +97,10 @@ function blindar<T extends object>(alvo: T, onde: string): T {
 
 function igual(a: unknown, b: unknown): boolean {
   if (a === null || a === undefined || b === null || b === undefined) return false;
+  // Coluna jsonb contra o texto JSON do filtro (`.eq("midias", JSON.stringify(x))`,
+  // a precondição de escrita das mídias de resposta rápida): o PostgREST compara
+  // o valor jsonb, não a string "[object Object]".
+  if (typeof a === "object" && typeof b === "string") return JSON.stringify(a) === b;
   return String(a) === String(b);
 }
 
@@ -106,7 +112,20 @@ function comparar(a: unknown, b: unknown): number | null {
   return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
+/**
+ * Valor de uma coluna para casamento de filtro, com as colunas CALCULADAS da
+ * migration 9765 (issue #6473) emulado como o banco: `contato_pessoal` é
+ * `coalesce(..., false)` — uma linha de fixture que não declara a chave é
+ * tratada como não-pessoal, e só `true` explícito cai no filtro `= false`.
+ * `contato_dono_pessoal` continua sendo o valor cru (NULL quando ausente).
+ */
+function valorDaColunaFake(linha: Record<string, unknown>, coluna: string): unknown {
+  if (coluna === "contato_pessoal") return linha.contato_pessoal === true;
+  return linha[coluna];
+}
+
 class Cadeia {
+  private readonly sales = new AppointmentSales();
   private readonly condicoes: Condicao[] = [];
   private operacao: OperacaoDaCadeia | null = null;
   private payload: unknown = undefined;
@@ -148,7 +167,8 @@ class Cadeia {
   upsert(payload: unknown, _opcoes?: unknown): this {
     return this.definir("upsert", payload);
   }
-  update(payload: unknown, _opcoes?: unknown): this {
+  update(payload: unknown, opcoes?: { count?: string }): this {
+    if (opcoes?.count) this.contagem = { head: false };
     return this.definir("update", payload);
   }
   delete(_opcoes?: unknown): this {
@@ -162,18 +182,29 @@ class Cadeia {
   }
 
   eq(coluna: string, valor: unknown): this {
+    if (this.tabela === "calendar_appointments" && coluna.startsWith("sales.")) {
+      this.sales.addFilter(coluna, (value) => igual(value, valor));
+      return this.filtrar(coluna, valor, null);
+    }
     if (coluna === "organization_id" || (this.tabela === "organizations" && coluna === "id")) {
       this.filtraOrganizacao = true;
     }
-    return this.filtrar(coluna, valor, (l) => igual(l[coluna], valor));
+    return this.filtrar(coluna, valor, (l) => igual(valorDaColunaFake(l, coluna), valor));
   }
   neq(coluna: string, valor: unknown): this {
-    return this.filtrar(coluna, valor, (l) => !igual(l[coluna], valor));
+    if (this.tabela === "calendar_appointments" && coluna.startsWith("sales.")) {
+      this.sales.addFilter(coluna, (value) => !igual(value, valor));
+      return this.filtrar(coluna, valor, null);
+    }
+    return this.filtrar(coluna, valor, (l) => !igual(valorDaColunaFake(l, coluna), valor));
   }
   in(coluna: string, valores: readonly unknown[]): this {
     return this.filtrar(coluna, valores, (l) => valores.some((v) => igual(l[coluna], v)));
   }
   is(coluna: string, valor: unknown): this {
+    if (this.tabela === "calendar_appointments" && coluna === "sales" && valor === null) {
+      return this.filtrar(coluna, valor, (row) => this.sales.hasNone(row, this.ctx.linhas.sales ?? []));
+    }
     return this.filtrar(coluna, valor, (l) =>
       valor === null ? l[coluna] === null || l[coluna] === undefined : l[coluna] === valor,
     );
@@ -471,6 +502,20 @@ export function criarClienteAdminFalso(opts: OpcoesDoFalso): {
     "cliente",
   );
   return { cliente, cadeias: ctx.cadeias, rpcs: ctx.rpcs, uploads: ctx.uploads, linhas };
+}
+
+/**
+ * Linhas vivas de uma tabela do cliente falso. Tabela sem entrada LANÇA (com o
+ * nome dela) em vez de virar lista vazia: um teste que lê uma tabela que não
+ * existe no cenário continua vermelho, como antes.
+ */
+export function linhasDaTabela(
+  falso: { linhas: Record<string, Record<string, unknown>[]> },
+  tabela: string,
+): Record<string, unknown>[] {
+  const lista = falso.linhas[tabela];
+  if (lista === undefined) throw new Error(`tabela ${tabela} sem linhas no cliente falso`);
+  return lista;
 }
 
 /**

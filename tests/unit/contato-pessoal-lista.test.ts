@@ -15,13 +15,14 @@ import { listMessagesHandler } from "@/app/api/v1/messages/_handler";
  * conversa some de tudo, com o histórico inteiro no banco para a volta.
  *
  * ─── SABOTAGEM (prova no CI) ───────────────────────────────────────────────
- * - Tirar o `.not("contact_id", ...)` da lista mas manter o da busca: a busca
- *   por prévia acha a conversa escondida (critério 2 acusa pelo `.not`).
- * - Tirar o `.eq("is_personal", false)` da subconsulta de contatos: busca por
- *   nome/telefone volta a achar pessoal.
+ * - Tirar o `.eq("contato_pessoal", false)` da lista principal: a busca por
+ *   prévia passa a achar a conversa escondida (critério 2 acusa pelo eq).
+ * - Tirar o `is_personal = v_pessoal` de `fn_contatos_da_busca` (migration 9421):
+ *   busca por nome/telefone volta a achar pessoal.
  * - Manter somando no counts: o badge diverge da lista (critério 3).
  * - Tirar o 404 do `getConversationHandler`: o caso "link direto dá 404" cai.
  * Linha para reverter: `app/api/v1/conversations/_handler.ts`,
+ * `supabase/migrations/*_9421_*.sql`,
  * `app/api/v1/conversations/counts/route.ts`, `app/api/v1/messages/_handler.ts`.
  */
 
@@ -34,34 +35,96 @@ const LISTA = semComentarios(fonte("app", "api", "v1", "conversations", "_handle
 const CONTAS = semComentarios(fonte("app", "api", "v1", "conversations", "counts", "route.ts"));
 const HISTORICO = semComentarios(fonte("app", "api", "v1", "messages", "_handler.ts"));
 
+/**
+ * Onde o filtro de pessoal da BUSCA mora desde o #4326 (fatia 1).
+ *
+ * O casamento de texto saiu do handler para `fn_contatos_da_busca` — `like` e
+ * `ilike` não são `leakproof`, e a RLS de `contacts` impedia o índice de
+ * trigrama de ser usado. O filtro de pessoal foi junto com o casamento: ele
+ * continua existindo UMA vez, só não é mais nesta consulta do PostgREST. A
+ * asserção abaixo segue a linha que ele ocupa hoje; se a função perder o filtro,
+ * este teste fica vermelho, como antes.
+ */
+const MIGRACOES = path.join(RAIZ, "supabase", "migrations");
+const ARQUIVO_9421 = fs.readdirSync(MIGRACOES).find((nome) => nome.includes("_9421_"));
+const FUNCAO_DA_BUSCA = ARQUIVO_9421
+  ? semComentarios(fs.readFileSync(path.join(MIGRACOES, ARQUIVO_9421), "utf8"))
+  : "";
+
 describe("lista do inbox esconde pessoal (critério 1)", () => {
-  it("a query principal exclui os contatos pessoais", () => {
-    expect(LISTA).toMatch(/idsDeContatosPessoais/);
-    expect(LISTA).toMatch(/\.not\("contact_id",\s*"in"/);
+  it("a query principal exclui os contatos pessoais pelo campo calculado 9765", () => {
+    // Novo contrato: corte direto `.eq("contato_pessoal", false)` no campo
+    // calculado (coalesce false para linha sem contato), sem lista de ids.
+    expect(LISTA).toMatch(/query = query\.eq\("contato_pessoal", false\)/);
+    expect(LISTA).not.toMatch(/idsDeContatosPessoais/);
+    expect(LISTA).not.toMatch(/\.not\("contact_id",\s*"in"/);
   });
 
-  it("a primitiva de ids é a mesma da busca (uma régua só)", () => {
-    expect(LISTA).toMatch(/export async function idsDeContatosPessoais/);
-    expect(LISTA).toMatch(/\.eq\("is_personal",\s*true\)/);
+  it("a aba Pessoal inverte o corte com o dono na mesma query", () => {
+    expect(LISTA).toMatch(
+      /query = query\s*\.eq\("contato_pessoal", true\)\s*\.eq\("contato_dono_pessoal", atorHumanoId\)/,
+    );
+    // Ator sem pessoa (token/agente) falha fechado antes de montar a query.
+    expect(LISTA).toMatch(/if \(!atorHumanoId\) return \{ conversations: \[\], cursor: null, has_more: false \};/);
   });
 });
 
 describe("busca zera para pessoal (critério 2: nome, telefone e prévia)", () => {
-  it("a subconsulta de contatos filtra pessoal", () => {
-    expect(LISTA).toMatch(/\.eq\("is_personal",\s*false\)/);
+  it("a subconsulta de contatos filtra pessoal pelo MESMO `querPessoal` da lista", () => {
+    // #4434: a régua deixou de ser a constante `false`. O que a spec 21 protegia
+    // continua protegido (padrão = pessoal fora da busca), e a aba Pessoal
+    // inverte pelo MESMO booleano em nome/telefone e na prévia — nunca por uma
+    // segunda condição que possa divergir.
+    expect(LISTA).toMatch(/const querPessoal = q\.pessoais === true \|\| q\.pessoais === "true"/);
+    // A catraca da doutrina antiga: ninguém pode voltar a FIXAR `false` numa
+    // ponta e deixar a outra invertida.
+    expect(LISTA).not.toMatch(/\.eq\("(?:contacts\.)?is_personal",\s*false\)/);
+
+    // #4326 (fatia 1): o casamento de texto saiu do handler para
+    // `fn_contatos_da_busca` (`security definer`), porque `like`/`ilike` não são
+    // `leakproof` e a RLS impediria o índice de trigrama. O filtro de pessoal foi
+    // junto — e foi junto como PARÂMETRO: o handler manda o mesmo `querPessoal`
+    // (e o dono) que a lista usa, e a função aplica nas DUAS pontas (ficha e
+    // telefone extra). A prova de COMPORTAMENTO (ficha pessoal não é achada) está
+    // em `tests/invariants/fn-contatos-da-busca-usa-o-indice.test.ts`; aqui fica a
+    // de FONTE, que é a que esta cerca sempre cobrou.
+    expect(LISTA, "a busca deixou de delegar o casamento à função").toMatch(
+      /fn_contatos_da_busca/,
+    );
+    expect(LISTA, "o booleano de pessoal não chega à função").toMatch(/p_pessoal:\s*querPessoal/);
+    expect(LISTA, "o dono da ficha pessoal não chega à função").toMatch(
+      /p_dono:\s*querPessoal\s*\?\s*atorHumanoId\s*:\s*null/,
+    );
+    expect(ARQUIVO_9421, "faltou a migration do filtro de pessoal").toBeDefined();
+    expect(FUNCAO_DA_BUSCA, "a função da busca não aplica o parâmetro de pessoal").toMatch(
+      /is_personal\s*=\s*v_pessoal/,
+    );
+    expect(FUNCAO_DA_BUSCA, "a função da busca voltou a FIXAR pessoal").not.toMatch(
+      /is_personal\s*=\s*false/,
+    );
+    // Duas tabelas, duas pontas: ficha (`contacts`) e telefone extra
+    // (`contact_phones`). Uma delas sem o filtro é a fresta que a spec 21 fecha.
+    expect(FUNCAO_DA_BUSCA.match(/is_personal\s*=\s*v_pessoal/g) ?? []).toHaveLength(3);
   });
 
-  it("a prévia segue coberta pelo .not da query principal", () => {
+  it("a prévia segue coberta pelo corte do campo calculado na query principal", () => {
     // Sem ids casados a busca por conteúdo segue sozinha — mas a conversa de
-    // pessoal nunca está na query principal para ser achada por ela.
-    expect(LISTA).toMatch(/\.not\("contact_id",\s*"in"/);
+    // pessoal nunca está na query principal para ser achada por ela: o eq
+    // `contato_pessoal=false` é aplicado antes da composição da busca.
+    expect(LISTA).toMatch(/query = query\.eq\("contato_pessoal", false\)/);
+    expect(LISTA).not.toMatch(/\.not\("contact_id",\s*"in"/);
   });
 });
 
 describe("contagem cai junto com a lista (critério 3)", () => {
-  it("toda contagem nasce com a mesma exclusão", () => {
-    expect(CONTAS).toMatch(/idsDeContatosPessoais/);
-    expect(CONTAS).toMatch(/\.not\("contact_id",\s*"in"/);
+  it("toda contagem nasce com a mesma exclusão no campo calculado", () => {
+    expect(CONTAS).toMatch(/q = q\.eq\("contato_pessoal", false\)/);
+    // A aba Pessoal da contagem usa o dono da sessão na mesma fábrica.
+    expect(CONTAS).toMatch(
+      /q = q\.eq\("contato_pessoal", true\)\.eq\("contato_dono_pessoal", donoId\)/,
+    );
+    expect(CONTAS).not.toMatch(/idsDeContatosPessoais/);
+    expect(CONTAS).not.toMatch(/\.not\("contact_id",\s*"in"/);
   });
 });
 
@@ -145,6 +208,9 @@ describe("link direto e histórico recusam (defesa em profundidade)", () => {
 
   it("o corte do histórico está no fonte (duas consultas planas, antes de tudo)", () => {
     expect(HISTORICO).toMatch(/\.select\("contact_id"\)/);
-    expect(HISTORICO).toMatch(/\.select\("is_personal"\)/);
+    // #4434: o histórico precisa do DONO para deixar o dono ler — sem ele o
+    // corte teria de continuar sendo "pessoal some para todos", e a thread do
+    // dono abriria vazia.
+    expect(HISTORICO).toMatch(/\.select\("is_personal, personal_owner_user_id"\)/);
   });
 });

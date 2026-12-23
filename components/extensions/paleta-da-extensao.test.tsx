@@ -70,10 +70,13 @@ function installation(overrides: Partial<InstalledExtensionView> = {}): Installe
       icon: "ListChecks",
     },
     permissions: ["navigation.tasks"],
+    accepted_permissions: [],
+    pending_permissions: [],
     enabled: false,
     revision: 1,
     configuration: { density: "comfortable", show_description: true },
     theme_palette: null,
+    layout_offered: null,
     compatible: true,
     compatibility_reason: null,
     installation_revision: 1,
@@ -81,6 +84,8 @@ function installation(overrides: Partial<InstalledExtensionView> = {}): Installe
     active_organizations: 1,
     removed_at: null,
     deactivated_by_removal_at: null,
+    profile: "declarative",
+    disabled_at: null,
     ...overrides,
   };
 }

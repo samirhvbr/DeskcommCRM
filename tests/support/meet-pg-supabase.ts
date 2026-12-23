@@ -14,6 +14,7 @@ export function meetPgSupabase(pool: pg.Pool) {
     data: Record<string, unknown> = {};
     conditions: Array<[string, string, unknown]> = [];
     one = false;
+    conflito: string[] = [];
     limitN: number | undefined;
     cols = "*";
     constructor(readonly table: string) {}
@@ -24,6 +25,13 @@ export function meetPgSupabase(pool: pg.Pool) {
     insert(data: Record<string, unknown>) {
       this.mode = "insert";
       this.data = data;
+      return this;
+    }
+    /** `upsert(linha, { onConflict: "a,b" })` — insert com `on conflict (a,b) do update`. */
+    upsert(data: Record<string, unknown>, opcoes?: { onConflict?: string }) {
+      this.mode = "upsert";
+      this.data = data;
+      this.conflito = (opcoes?.onConflict ?? "id").split(",").map((c) => c.trim());
       return this;
     }
     update(data: Record<string, unknown>) {
@@ -45,6 +53,16 @@ export function meetPgSupabase(pool: pg.Pool) {
     }
     is(k: string, v: unknown) {
       this.conditions.push([k, "is", v]);
+      return this;
+    }
+    /**
+     * `.not(coluna, "is", null)` — o "não é nulo" que as leituras de telefone
+     * usam para não casar ficha sem número. Só a forma `is null` é traduzida:
+     * qualquer outro operador reprova em vez de virar SQL inventado.
+     */
+    not(k: string, op: string, v: unknown) {
+      if (op !== "is" || v !== null) throw Error(`not(${k}, ${op}) não suportado neste harness`);
+      this.conditions.push([k, "not_is", v]);
       return this;
     }
     in(k: string, v: unknown[]) {
@@ -91,9 +109,11 @@ export function meetPgSupabase(pool: pg.Pool) {
               .map(([k, op, v]) =>
                 op === "is"
                   ? `${field(k)} is null`
-                  : op === "in"
-                    ? `${field(k)}=any(${param(v)})`
-                    : `${field(k)}${op}${param(v)}`,
+                  : op === "not_is"
+                    ? `${field(k)} is not null`
+                    : op === "in"
+                      ? `${field(k)}=any(${param(v)})`
+                      : `${field(k)}${op}${param(v)}`,
               )
               .join(" and ")
           : "";
@@ -104,6 +124,17 @@ export function meetPgSupabase(pool: pg.Pool) {
         else if (this.mode === "insert") {
           const entries = Object.entries(this.data).filter(([, v]) => v !== undefined);
           sql = `insert into ${table}(${entries.map(([k]) => identifier(k)).join(",")}) values(${entries.map(([, v]) => param(v)).join(",")}) returning *`;
+        } else if (this.mode === "upsert") {
+          const entries = Object.entries(this.data).filter(([, v]) => v !== undefined);
+          const chave = new Set(this.conflito);
+          sql =
+            `insert into ${table}(${entries.map(([k]) => identifier(k)).join(",")}) values(${entries.map(([, v]) => param(v)).join(",")})` +
+            ` on conflict (${this.conflito.map(identifier).join(",")}) do update set ` +
+            entries
+              .filter(([k]) => !chave.has(k))
+              .map(([k]) => `${identifier(k)}=excluded.${identifier(k)}`)
+              .join(",") +
+            " returning *";
         } else if (this.mode === "update")
           sql = `update ${table} set ${Object.entries(this.data)
             .filter(([, v]) => v !== undefined)
@@ -145,10 +176,11 @@ export function meetPgSupabase(pool: pg.Pool) {
         const entries = Object.entries(args);
         const result = await pool.query(
           `select ${identifier(name)}(${entries.map(([k], i) => `${identifier(k)}=>$${i + 1}`).join(",")}) r`,
-          entries.map(([key, value]) => {
-            // Esta porta recebe text[]; os demais argumentos preservam JSONB.
-            if (name === "fn_reply_record_receipt" && key === "p_echo_ids" && Array.isArray(value))
-              return value;
+          entries.map(([, value]) => {
+            // `text[]` (o `p_echo_ids` do recibo e o `p_telefones` da pergunta
+            // LGPD em lote) vai como ARRAY: `pg` monta o literal do Postgres, e
+            // `JSON.stringify` viraria uma string com colchetes, que não é array.
+            if (Array.isArray(value)) return value;
             return typeof value === "object" && value !== null ? JSON.stringify(value) : value;
           }),
         );

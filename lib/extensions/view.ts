@@ -1,5 +1,7 @@
 /** Contrato de apresentação; não importa cliente de banco nem configuração do servidor. */
+import type { LayoutDeExtensao } from "./layout";
 import type { CatalogEntry, ExtensionConfiguration, ExtensionManifest } from "./manifest";
+import type { ExtensionPermission } from "./capacidades";
 import type { PaletaDeTema } from "./tema";
 import type { ExtensionOperationKind, ExtensionOperationStatus } from "./vocabulario";
 
@@ -25,6 +27,11 @@ export interface ExtensionOperationView {
   organizations_affected: number | null;
   created_at: string;
   updated_at: string;
+  /**
+   * Só na resposta de instalar um módulo `connected`: `true` quando a instalação foi gravada mas o
+   * segredo ainda não existe (a gravação falhou). Quem administra gera o primeiro ao girar o segredo.
+   */
+  secret_pending?: boolean;
 }
 
 /** A versão para a qual "Desfazer a última troca" volta. Só quem administra a instalação a vê. */
@@ -45,6 +52,20 @@ export interface InstalledExtensionView {
   version: string;
   display: ExtensionManifest["display"];
   permissions: ExtensionManifest["permissions"];
+  /**
+   * O que a ORGANIZAÇÃO aceitou explicitamente (#3076).
+   *
+   * Não se confunde com `permissions`: aquele é o que o pacote PEDE, este é o que o dono da
+   * organização CONCEDEU. A tela precisa dos dois para mostrar "o que já valia" e "o que falta".
+   */
+  accepted_permissions: ExtensionPermission[];
+  /**
+   * As permissões de efeito que a versão vigente exige e o aceite ainda não cobre.
+   *
+   * Não vazio = a extensão não age, mesmo ativa e compatível. Leitura opcional de contexto é
+   * oferecida separadamente; atualizar com outro conjunto de permissões segue recusado (6-bis).
+   */
+  pending_permissions: ExtensionPermission[];
   enabled: boolean;
   /** Revisão do VÍNCULO desta organização (a precondição de configurar). */
   revision: number;
@@ -56,6 +77,12 @@ export interface InstalledExtensionView {
    * o manifesto declarou — `temaAplicavel`, `lib/extensions/tema.ts`).
    */
   theme_palette: PaletaDeTema | null;
+  /**
+   * A disposição que o MANIFESTO desta versão declara em `contributions.layout`.
+   * `null` = a extensão não oferece layout: a tela não mostra o campo e o gancho
+   * não aplica nada (`layoutAplicavel`, `lib/extensions/layout.ts`).
+   */
+  layout_offered: LayoutDeExtensao | null;
   compatible: boolean;
   compatibility_reason: string | null;
   /** Revisão da INSTALAÇÃO (a precondição de atualizar, desfazer e remover). */
@@ -67,6 +94,26 @@ export interface InstalledExtensionView {
   removed_at: string | null;
   /** O vínculo desta organização foi desligado pela remoção e ainda não foi reativado. */
   deactivated_by_removal_at: string | null;
+  /**
+   * O perfil do manifesto desta versão; `null` quando o pacote gravado não pôde ser lido. A tela só
+   * oferece o interruptor para `connected`: guia declarativo e módulo de dados não têm o que desligar.
+   */
+  profile: ExtensionManifest["profile"] | null;
+  /**
+   * O interruptor da instalação (spec 33, D8): quando o responsável a desligou. `null` = ligada.
+   * Só significa algo para o perfil `connected`; a F1 guarda e mostra, a F2/F4 leem para negar acesso.
+   */
+  disabled_at: string | null;
+  /**
+   * Só para quem administra a instalação e só no perfil `connected`: `true` quando a instalação
+   * ainda não tem segredo. O botão de segredo vira "Gerar segredo". Ausente = não se sabe.
+   */
+  secret_pending?: boolean;
+  /**
+   * As permissões `area.*` que ESTA organização consentiu para o módulo `connected` (spec 33, F3).
+   * Ausente ou vazio = nenhuma área consentida. Só as declaradas no pacote podem estar aqui.
+   */
+  consented_areas?: string[];
 }
 
 export interface RemovedInstallationView {

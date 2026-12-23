@@ -123,6 +123,12 @@ const schema = z.object({
   /** Optional dedicated secret for cron endpoints (S-06.07 onwards). */
   INTERNAL_CRON_SECRET: z.string().optional().default(""),
   /**
+   * Módulo `amigo` (#4227): troca a origem da API do Amigo por ESTE computador,
+   * para a prova de tela com receptor de mentira. Só `http(s)://127.0.0.1|localhost`
+   * vale; qualquer outro valor é ignorado (`origemDoAmigo`, lib/amigo/transport.ts).
+   */
+  AMIGO_API_ORIGIN_LOCAL: z.string().optional().default(""),
+  /**
    * Segredo do DONO DA INSTALAÇÃO para `POST /api/v1/tenants/provision` (um
    * sistema externo cria organizações). Vazio por padrão = a rota não existe
    * (404); com menos de 32 caracteres também fica desligada.
@@ -132,6 +138,11 @@ const schema = z.object({
   // Laboratório local de extensões: origem HTTP exata em 127.0.0.1. O cliente
   // recusa a exceção se a URL do app não for loopback. Vazio mantém HTTPS público.
   EXTENSIONS_LOCAL_CATALOG_ORIGIN: z.string().optional().default(""),
+
+  // Eco de IP do "Testar proxy" (#4916). Vazio = api.ipify.org (só IP). Lido
+  // por `urlDoEco()` direto do process.env, no clique; declarado aqui para
+  // constar do contrato de env.
+  PROXY_ECHO_URL: z.string().optional().default(""),
 
   /**
    * Retenção do arquivo do corpo cru dos webhooks (`webhook_events_log`).
@@ -298,6 +309,14 @@ const schema = z.object({
   // em `lib/channels/zernio/credentials.ts`, pelo resolvedor da instalação, a
   // cada chamada — nunca por `env.`, para a troca na tela valer na hora.
   ZERNIO_PLATFORM_API_KEY: z.string().optional().default(""),
+
+  // ─── Comentários do YouTube (#5756) — OPCIONAL ───
+  //
+  // Chave da YouTube Data API v3, só para LER comentários públicos de um vídeo
+  // do canal conectado. Vazia = o botão "Ler comentários do vídeo" explica que
+  // falta esta chave; nada mais muda. Quem lê é `chaveDaApiDoYoutube()` em
+  // `lib/channels/social/youtube/comentarios.ts`, a cada leitura.
+  YOUTUBE_API_KEY: z.string().optional().default(""),
 
   // Upstash Redis
   UPSTASH_REDIS_REST_URL: required("UPSTASH_REDIS_REST_URL"),
@@ -583,6 +602,12 @@ const schema = z.object({
   PACING_LEDGER_RETENTION_DAYS: z.string().optional().default(""),
   OUTBOUND_COPIES_RETENTION_DAYS: z.string().optional().default(""),
   LEAD_CHECKPOINT_RETENTION_DAYS: z.string().optional().default(""),
+  /**
+   * Recibos de entrega da hotelaria (`hotelaria_recebimentos`, módulo opcional,
+   * decisão L8 do plano 2026-12-03-hotelaria). `z.string()` pela MESMA razão das
+   * irmãs — quem interpreta é `lib/retencao/politica.ts`. Padrão 90, piso 7.
+   */
+  HOTELARIA_RECEBIMENTOS_RETENCAO_DIAS: z.string().optional().default(""),
 
   // LGPD export (S-08.04)
   LGPD_SIGNING_KEY: z.string().optional().default(""),
@@ -695,6 +720,21 @@ const schema = z.object({
   SIGNUP_MODE: z.string().optional().default(""),
 
   /**
+   * O que o servidor MCP (`/api/mcp`) faz com argumento que a ferramenta não
+   * declara: `reject` (padrão — recusa e diz qual é) ou `ignore` (descarta em
+   * silêncio, como era antes). Vazio = `reject`. É a válvula de quem opera uma
+   * integração cujo cliente manda chave por conta própria e que parou depois de
+   * atualizar; as que o n8n manda já são descartadas sem isto, em
+   * `lib/mcp/server.ts`. Valor inválido em argumento que existe segue recusado
+   * nos dois modos.
+   *
+   * `z.string()` e não `z.enum`, pelo motivo escrito em `SIGNUP_MODE`: valor
+   * irreconhecível não pode derrubar o app na primeira requisição. Ele vale
+   * como `reject`.
+   */
+  MCP_UNKNOWN_ARGUMENTS: z.string().optional().default(""),
+
+  /**
    * Par VAPID do Web Push. Opcionais: sem elas a bandeja só funciona com a aba
    * viva (Notification API + SW local). O kit gera o par sozinho no install e na
    * atualização; fora dele, `npx web-push generate-vapid-keys`. Nunca troque um par
@@ -702,6 +742,32 @@ const schema = z.object({
    */
   VAPID_PUBLIC_KEY: z.string().optional().default(""),
   VAPID_PRIVATE_KEY: z.string().optional().default(""),
+
+  /**
+   * Chave PRIVADA (PEM PKCS#8, curva P-256) com que o host assina o JWT de contexto do módulo
+   * conectado (spec 33, F3). Vazio = recurso desligado: a rota de contexto responde 503 e, sem
+   * `MODULE_JWT_PRIVATE_KEY`, o módulo fica como `viewer` — lê o que um visitante lê; rotas que
+   * cobram `agent` respondem 403 `forbidden_role`. A chave só acrescenta a identificação da
+   * pessoa, com teto `manager`. Instalação fresca não precisa dela. Nunca vai a log.
+   */
+  MODULE_JWT_PRIVATE_KEY: z.string().optional().default(""),
+
+  /**
+   * Canal de recados (`lib/recados/`). Vazio ou `ligado` deixam a decisão com a
+   * tela — um `ligado` aqui nunca religa o que alguém desligou por lá. Qualquer
+   * outro valor desliga e trava (`lib/recados/preferencias.ts`): a chave de
+   * privacidade falha para o lado de desligar, não para o de buscar.
+   */
+  RECADOS_GERAL: z.string().optional().default(""),
+  RECADOS_AVISOS: z.string().optional().default(""),
+  RECADOS_OPORTUNIDADES: z.string().optional().default(""),
+  /**
+   * Origem e chave pública (SPKI DER em base64, Ed25519) de outro canal — o e2e
+   * e um fork com canal próprio. A chave daqui SUBSTITUI as embutidas, não soma:
+   * uma origem trocada sem a chave dela não mostra nada. Vazio = o canal oficial.
+   */
+  RECADOS_ORIGEM: z.string().optional().default(""),
+  RECADOS_CHAVE_PUBLICA: z.string().optional().default(""),
 });
 
 let parsed = schema.safeParse(process.env);

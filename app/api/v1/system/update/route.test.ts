@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   // `null` (e não `{ code: "", message: "" }`) porque a rota checa `if (error)`:
@@ -9,6 +9,10 @@ const mocks = vi.hoisted(() => ({
   insertError: null as { code: string; message: string } | null,
   audit: vi.fn(),
   insertRow: vi.fn(),
+  /** Cada `update()` da rota — é por ele que o run vencido é fechado. */
+  updateRow: vi.fn(),
+  /** O `update()` do agendamento pendente (D5) — separado para não contar como run. */
+  updateAgendamento: vi.fn(),
   escrita: vi.fn(async () => ({
     user: { id: "owner" },
     platformAdmin: { user_id: "owner", scope: "full", mfa_required: false },
@@ -38,7 +42,7 @@ vi.mock("@/lib/auth/requirePlatformAdmin", async (importOriginal) => ({
   requirePlatformAdminEscrita: mocks.escrita,
 }));
 vi.mock("@/lib/audit", () => ({ audit: mocks.audit }));
-vi.mock("@/lib/logger", () => ({ logger: { error: vi.fn(), info: vi.fn() } }));
+vi.mock("@/lib/logger", () => ({ logger: { error: vi.fn(), info: vi.fn(), warn: vi.fn() } }));
 vi.mock("@/lib/supabase/admin", () => ({
   createAdminClient: () => ({
     from(table: string) {
@@ -49,6 +53,11 @@ vi.mock("@/lib/supabase/admin", () => ({
         limit: () => query,
         insert: (row: unknown) => {
           mocks.insertRow(row);
+          return query;
+        },
+        update: (row: unknown) => {
+          if (table === "system_update_schedules") mocks.updateAgendamento(row);
+          else mocks.updateRow(row);
           return query;
         },
         maybeSingle: async () => {
@@ -449,4 +458,167 @@ it("origem com sufixo de desenvolvimento não vira uma tag publicada no pedido d
   expect(mocks.insertRow).toHaveBeenCalledWith(
     expect.objectContaining({ to_version: "1.1.0", force_requested: true }),
   );
+});
+
+/**
+ * A SEGUNDA PORTA DO RUN (#4334): a janela de manutenção.
+ *
+ * O defeito medido: com `SYSTEM_UPDATE_WINDOW` configurada, o clique das 10h
+ * fica `dispatched` de propósito até a janela abrir — e o SEGUNDO clique das
+ * 10h15 fechava aquele run como "Run abandonado: o agente do host não reportou
+ * o desfecho a tempo", cancelando o agendamento da madrugada em silêncio.
+ *
+ * A hora agendada vem do agente do host (`scheduled_for`, o `run_scheduled` do
+ * #4350): o app não relê a janela, então o fuso do contêiner não entra na conta.
+ * Os instantes são absolutos (`Z`) pelo mesmo motivo.
+ */
+describe("janela de manutenção da atualização (#4334)", () => {
+  const CLIQUE = "2026-11-12T13:00:00.000Z";
+  const JANELA_ABRE = "2026-11-13T05:00:00.000Z";
+  const depois = (iso: string, minutos: number) =>
+    new Date(Date.parse(iso) + minutos * 60 * 1000);
+
+  function relogioEm(data: Date) {
+    vi.useFakeTimers();
+    vi.setSystemTime(data);
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const clique = () => new NextRequest("http://localhost/api/v1/system/update", { method: "POST" });
+
+  it("o segundo clique 16 min depois NÃO fecha o pedido que o agente agendou", async () => {
+    relogioEm(depois(CLIQUE, 16));
+    comRuns({
+      id: "run-agendado",
+      status: "dispatched",
+      dispatched_at: CLIQUE,
+      scheduled_for: JANELA_ABRE,
+    });
+
+    const res = await POST(clique());
+
+    expect(res.status).toBe(409);
+    const { error } = await res.json();
+    expect(error.code).toBe("state_conflict");
+    expect(error.message).toContain("janela de manutenção");
+    expect(error.message).toContain("continua de pé");
+    // O run NÃO foi fechado: é isso que o segundo clique fazia e deixou de fazer.
+    expect(mocks.updateRow).not.toHaveBeenCalled();
+    // E nenhum pedido novo foi gravado — o agendamento em voo continua sendo ele.
+    expect(mocks.insertRow).not.toHaveBeenCalled();
+  });
+
+  it("a janela abriu há menos de 15 min: o pedido está em andamento, não agendado", async () => {
+    relogioEm(depois(JANELA_ABRE, 10));
+    comRuns({
+      id: "run-agendado",
+      status: "dispatched",
+      dispatched_at: CLIQUE,
+      scheduled_for: JANELA_ABRE,
+    });
+
+    const res = await POST(clique());
+
+    expect(res.status).toBe(409);
+    const { error } = await res.json();
+    expect(error.message).toBe("Já existe uma atualização em andamento.");
+    expect(mocks.updateRow).not.toHaveBeenCalled();
+  });
+
+  it("15 min depois da hora agendada sem desfecho, o run é fechado", async () => {
+    // Fechá-lo é o que impede o índice único parcial (migration 0090) de
+    // travar todo pedido novo.
+    relogioEm(depois(JANELA_ABRE, 16));
+    comRuns({
+      id: "run-agendado",
+      status: "dispatched",
+      dispatched_at: CLIQUE,
+      scheduled_for: JANELA_ABRE,
+    });
+
+    const res = await POST(clique());
+
+    expect(res.status).toBe(200);
+    expect(mocks.updateRow).toHaveBeenCalledTimes(1);
+    const fechado = mocks.updateRow.mock.calls[0]?.[0] as { status?: string; log_tail?: string };
+    expect(fechado.status).toBe("failed");
+    expect(fechado.log_tail).toContain("Run abandonado");
+  });
+
+  it("sem agendamento do agente, o comportamento de antes continua: 15 min após o clique", async () => {
+    relogioEm(depois(CLIQUE, 16));
+    comRuns({
+      id: "run-vencido",
+      status: "dispatched",
+      dispatched_at: CLIQUE,
+      scheduled_for: null,
+    });
+
+    const res = await POST(clique());
+
+    expect(res.status).toBe(200);
+    expect(mocks.updateRow).toHaveBeenCalledTimes(1);
+    const fechado = mocks.updateRow.mock.calls[0]?.[0] as { status?: string };
+    expect(fechado.status).toBe("failed");
+  });
+});
+
+// ── D5: "Atualizar agora" dispensa o agendamento pendente ─────────────────────
+
+describe("agendamento pendente (D5)", () => {
+  it("sem agendamento pendente, não audita dispensa nenhuma", async () => {
+    const res = await POST(
+      new NextRequest("http://localhost/api/v1/system/update", { method: "POST" }),
+    );
+    expect(res.status).toBe(200);
+    expect(mocks.updateAgendamento).toHaveBeenCalledTimes(1);
+    expect(mocks.audit).toHaveBeenCalledTimes(1);
+    expect(mocks.audit.mock.calls[0]?.[0]).toMatchObject({ action: "system.update_requested" });
+  });
+
+  it("com agendamento pendente, dispensa por update_now e audita a dispensa", async () => {
+    mocks.respostas.system_update_schedules = [
+      {
+        data: { id: "ag-1", scheduled_at: "2026-12-20T03:00:00.000Z", to_version: "1.1.0" },
+        error: null,
+      },
+    ];
+    const res = await POST(
+      new NextRequest("http://localhost/api/v1/system/update", { method: "POST" }),
+    );
+    expect(res.status).toBe(200);
+    expect(mocks.updateAgendamento).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "dismissed", reason: "update_now" }),
+    );
+    const acoes = mocks.audit.mock.calls.map((c) => (c[0] as { action: string }).action);
+    expect(acoes).toEqual(["system.update_requested", "system.update_schedule_dismissed"]);
+    expect(mocks.audit.mock.calls[1]?.[0]).toMatchObject({
+      resourceType: "system_update_schedule",
+      resourceId: "ag-1",
+      metadata: { reason: "update_now", to_version: "1.1.0" },
+    });
+  });
+
+  it("falha ao dispensar o agendamento não derruba o pedido (best-effort)", async () => {
+    mocks.respostas.system_update_schedules = [
+      { data: null, error: { code: "42P01", message: "relation does not exist" } },
+    ];
+    const res = await POST(
+      new NextRequest("http://localhost/api/v1/system/update", { method: "POST" }),
+    );
+    expect(res.status).toBe(200);
+    expect((await res.json()).data.run_id).toBe("run-novo");
+  });
+
+  it("não dispensa nada quando o pedido é recusado (409): o agendamento sobrevive", async () => {
+    mocks.insertError = { code: "23505", message: "duplicate key" };
+    const res = await POST(
+      new NextRequest("http://localhost/api/v1/system/update", { method: "POST" }),
+    );
+    expect(res.status).toBe(409);
+    expect(mocks.updateAgendamento).not.toHaveBeenCalled();
+  });
 });

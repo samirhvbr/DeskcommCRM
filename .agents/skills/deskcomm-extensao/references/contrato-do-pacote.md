@@ -31,7 +31,7 @@ sim.
 | Campo | Regra | Observação |
 |---|---|---|
 | `format_version` | exatamente `1` | é a versão do **formato**, não a sua |
-| `profile` | exatamente `"declarative"` | o único perfil que existe |
+| `profile` | `"declarative"` para este guia | o host admite também `data` e `connected`, cada um com contrato próprio: `grep -n 'profile: z.enum' lib/extensions/manifest.ts` |
 | `publisher` | slug `^[a-z0-9]+(?:-[a-z0-9]+)*$`, 2 a 64 caracteres | quem publica; sem maiúscula, acento ou espaço |
 | `name` | mesmo formato de slug | `publisher` + `name` + `version` é a identidade |
 | `version` | SemVer `x.y.z`, inteiros sem zero à esquerda, até 64 caracteres | sem `-beta`, sem `+build` |
@@ -60,8 +60,10 @@ vê o pt-BR com a marca de que não há tradução.
 ### `host_api` — a janela que você garante
 
 O host atual é a constante `HOST_API_VERSION` de `lib/extensions/manifest.ts`
-(`grep -n "HOST_API_VERSION =" lib/extensions/manifest.ts`). Um pacote é compatível quando
-`min <= host <= max`.
+(`grep -n "HOST_API_VERSION =" lib/extensions/manifest.ts`), e o host ainda LÊ as versões de
+`SUPPORTED_HOST_API_VERSIONS` (hoje 2 e 3). Um pacote é compatível quando a janela `min..max`
+contém ao menos uma delas. Um pacote que declara `turn_flow` ou permissão `turn.*` exige `min` 3:
+o leitor API2 não conhece o fluxo do turno.
 
 A janela é uma **declaração sua**, não um enfeite: dizer `{"min":1,"max":1}` é dizer "eu garanto
 isto até a versão 1 do contrato", e num host mais novo o pacote fica incompatível — o que está

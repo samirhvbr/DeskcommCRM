@@ -111,12 +111,15 @@ beforeEach(() => {
       {
         id: "reserva",
         organization_id: "org",
+        // `not null default 'local'` desde a 9392: o cron só lembra compromisso local.
+        authority: "local",
         contact_id: "cliente",
         conversation_id: "conversa-clinica",
         title: "Design",
         status: "confirmed",
         starts_at: new Date(Date.now() + 30 * 60_000).toISOString(),
         reminder_sent_offsets_minutes: [],
+        reminder_sent_at: null,
         calendar_event_types: {
           name: "Design",
           reminder_enabled: true,
